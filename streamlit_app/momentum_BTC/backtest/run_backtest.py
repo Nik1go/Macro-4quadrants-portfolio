@@ -1,9 +1,21 @@
+"""
+Offline Research & Backtest Generator for Crypto Momentum Strategy.
+
+Runs on strictly closed candles using the corrected point-in-time universe,
+common warmup-aligned evaluation dates, 00:05 UTC execution price modeling,
+and filter ablation analysis.
+
+Usage:
+    airflow_venv/bin/python streamlit_app/momentum_BTC/backtest/run_backtest.py --start-date 2025-01-01
+    airflow_venv/bin/python streamlit_app/momentum_BTC/backtest/run_backtest.py --offline --archived-only
+"""
+
+import argparse
+import json
 import os
 import sys
 import pandas as pd
-import json
 
-# Add project root to path
 current_dir = os.path.dirname(os.path.abspath(__file__))
 momentum_dir = os.path.dirname(current_dir)
 project_root = os.path.dirname(os.path.dirname(momentum_dir))
@@ -13,133 +25,158 @@ if momentum_dir not in sys.path:
 if project_root not in sys.path:
     sys.path.insert(0, project_root)
 
-# Import the backtest logic from streamlit app
-import momentum_utils as mu
 import data_fetcher as dfetch
+import momentum_utils as mu
+from event_study import (
+    StrategyConfig,
+    load_market_panel,
+    run_event_and_portfolio_study,
+    run_filter_ablation,
+)
 
-def run_offline_backtest():
-    """
-    Executes the full VectorBT heatmap optimization offline (via Airflow).
-    Saves the results into data/crypto/backtest/ for Streamlit to consume instantly.
-    """
-    print("Starting Offline Momentum Backtest Optimization...")
-    
-    # 1. Output directory
-    crypto_data_dir = os.path.join(project_root, "data", "crypto")
+
+def run_offline_backtest(
+    start_date: str = "2025-01-01",
+    offline: bool = False,
+    archived_only: bool = False,
+    top_n: int = 20,
+    data_root: str = None,
+):
+    print("=" * 65)
+    print("Starting Corrected Crypto Momentum Research & Backtest...")
+    print("=" * 65)
+
+    alt_usdt_dir, _ = dfetch._get_data_dirs(data_root=data_root)
+    crypto_data_dir = os.path.dirname(alt_usdt_dir)
     backtest_out_dir = os.path.join(crypto_data_dir, "backtest_results")
     os.makedirs(backtest_out_dir, exist_ok=True)
-    
-    # 2. Parameters
-    start_date = "2026-01-01"
-    
-    # 3. Dynamic Universe (Top 20 Cryptos by 24h Volume + BTC)
-    print("Fetching dynamic universe for backtest (Top 20 by Volume)...")
-    top_symbols, _ = dfetch.fetch_top_symbols(n=80)  # Wide universe for rolling volume filter
-    print(f"Universe selected: {top_symbols}")
-    
-    # 3b. Load the recorded daily universe history
+
+    if not offline:
+        try:
+            top_symbols, _ = dfetch.fetch_top_symbols(n=80, data_root=data_root)
+        except Exception as e:
+            print(f"⚠️ Network symbol refresh skipped ({e}), using local CSV symbols.")
+            top_symbols = sorted(dfetch._existing_csv_symbols(alt_usdt_dir))
+    else:
+        top_symbols = sorted(dfetch._existing_csv_symbols(alt_usdt_dir))
+
+    print(f"Symbols loaded: {len(top_symbols)} | Start date: {start_date} | Archived-only: {archived_only}")
+
     daily_univ_path = os.path.join(crypto_data_dir, "daily_universe.json")
     daily_universe_dict = {}
     if os.path.exists(daily_univ_path):
-        with open(daily_univ_path, "r") as f:
+        with open(daily_univ_path, "r", encoding="utf-8") as f:
             daily_universe_dict = json.load(f)
-        print(f"Loaded daily universe history for {len(daily_universe_dict)} distinct days.")
-    else:
-        print("No daily_universe.json found. Engine will rely completely on historical rolling 30d baseline.")
-    
-    # 4. Execute Grid Search
-    # Grid etendue pour une heatmap plus granulaire (5x5x3x3x2x2 = ~900 tests)
+        print(f"Loaded daily_universe.json snapshots: {len(daily_universe_dict)} archived days.")
+
+    # 1. Grid Search (common evaluation dates across all SMA & Lookback pairs)
     results_df, best_params, pf, btc_close = mu.run_grid_search_simulation(
         symbols=top_symbols,
         start_date=start_date,
         sma_periods=[20, 30, 50, 80, 120],
         roll_lookbacks=[30, 60, 120, 180, 240],
-        skew_threshs=[0.0, 0.10, 0.20],
+        skew_threshs=[None, 0.0, 0.15],
         std_mults=[0.3, 0.5, 0.8],
         atr_mults=[2.0, 3.0],
-        streak_limits=[2, 3, 5],
+        streak_limits=[3],
         vol_filters=[True, False],
         fees_bps=6,
         slippage_bps=10,
-        daily_universe_dict=daily_universe_dict
+        daily_universe_dict=daily_universe_dict,
+        archived_only=archived_only,
+        top_n=top_n,
+        data_root=data_root,
     )
-    
-    if pf is None:
-        print("Backtest failed: No data or no trades triggered.")
-        return
-        
-    # 4. Save Grid Search Data
-    grid_path = os.path.join(backtest_out_dir, "grid_search_results.csv")
-    results_df.to_csv(grid_path, index=False)
-    print(f"Saved: {grid_path}")
-    
-    # 5. Save Equity Curve Data
-    equity_series = pf.value()
-    bh_series = (btc_close / btc_close.iloc[0]) * 10000.0
-    
-    equity_df = pd.DataFrame({
-        "Momentum_Equity": equity_series,
-        "Buy_and_Hold_BTC": bh_series
-    })
-    equity_path = os.path.join(backtest_out_dir, "equity_curves.csv")
-    equity_df.to_csv(equity_path)
-    print(f"Saved: {equity_path}")
-    
-    # 6. Save Stats & Best Params
-    stats = pf.stats()
-    results_dict = {
-        "best_sma": int(best_params[0]),
-        "best_lookback": int(best_params[1]),
-        "start_date": start_date,
-        "tot_ret_pct": float(stats.get("Total Return [%]", 0.0)),
-        "sharpe": float(stats.get("Sharpe Ratio", 0.0)),
-        "win_rate_pct": float(stats.get("Win Rate [%]", 0.0)),
-        "max_dd_pct": float(stats.get("Max Drawdown [%]", 0.0))
-    }
-    
-    res_path = os.path.join(backtest_out_dir, "backtest_summary.json")
-    with open(res_path, "w") as f:
-        json.dump(results_dict, f, indent=4)
-    print(f"Saved: {res_path}")
-    
-    # 7. Save Trades Log
-    trades_df = pf.trades.records_readable
-    if not trades_df.empty:
-        # VectorBT uses Direction 0 for Long and 1 for Short
-        if "Direction" in trades_df.columns:
-            trades_df["Side"] = trades_df["Direction"].map({0: "Long", 1: "Short", "Long": "Long", "Short": "Short"}).fillna("Long/Short")
-        else:
-            trades_df["Side"] = "Long/Short"
 
-        # Attach indicator values that triggered the trade (T-1)
-        try:
-            import indicators.calc_indicators as calc
-            indicators = calc.compute_btc_indicators(btc_close, sma_period=int(best_params[0]), roll_lookback=int(best_params[1]))
-            
-            sig_dates = pd.to_datetime(trades_df["Entry Timestamp"]) - pd.Timedelta(days=1)
-            # Map index values using series
-            trades_df["BTC Skew"] = sig_dates.map(indicators["btc_skew"]).round(4)
-            trades_df["BTC 5D Ret"] = sig_dates.map(indicators["btc_ret_5d"]).round(4)
-            trades_df["BTC Median"] = sig_dates.map(indicators["btc_median"]).round(4)
-            trades_df["BTC Std"] = sig_dates.map(indicators["btc_std"]).round(4)
-            
-            def format_cond(row):
-                if pd.isna(row["BTC 5D Ret"]): return ""
-                if row["Side"] == "Long":
-                    return f"{row['BTC 5D Ret']} > {row['BTC Median']} + {row['BTC Std']}"
-                elif row["Side"] == "Short":
-                    return f"{row['BTC 5D Ret']} < {row['BTC Median']} - {row['BTC Std']}"
-                return ""
-                
-            trades_df["Extrême Condition"] = trades_df.apply(format_cond, axis=1)
-        except Exception as e:
-            print(f"Failed to attach indicators: {e}")
-            
+    grid_path = os.path.join(backtest_out_dir, "grid_search_results.csv")
+    if results_df is not None and not results_df.empty:
+        results_df.to_csv(grid_path, index=False)
+        print(f"Saved: {grid_path} ({len(results_df)} combinations on identical dates)")
+
+    # 2. Run Baseline Event Study & Filter Ablation
+    panel = load_market_panel(data_root=data_root, symbols=top_symbols)
+    base_cfg = StrategyConfig(
+        start_date=start_date,
+        top_n=top_n,
+        archived_only=archived_only,
+        sma_period=int(best_params[0]) if best_params else 50,
+        roll_lookback=int(best_params[1]) if best_params else 120,
+        use_skew_filter=(best_params[2] != "OFF") if best_params else True,
+        skew_thresh=float(best_params[2]) if (best_params and best_params[2] != "OFF") else 0.15,
+        std_mult=float(best_params[3]) if best_params else 0.5,
+        atr_mult=float(best_params[4]) if best_params else 2.0,
+        streak_limit=int(best_params[5]) if best_params else 3,
+        use_vol_filter=bool(best_params[6]) if best_params else True,
+    )
+    study = run_event_and_portfolio_study(panel, base_cfg)
+    ablation_df, ablation_meta = run_filter_ablation(panel, base_cfg, target_horizon=5)
+
+    events_path = os.path.join(backtest_out_dir, "events_log.csv")
+    study["events_df"].to_csv(events_path, index=False)
+    print(f"Saved: {events_path} ({len(study['events_df'])} events)")
+
+    ablation_path = os.path.join(backtest_out_dir, "filter_ablation.csv")
+    ablation_df.to_csv(ablation_path, index=False)
+    print(f"Saved: {ablation_path}")
+
+    if not study["equity_df"].empty:
+        equity_path = os.path.join(backtest_out_dir, "equity_curves.csv")
+        study["equity_df"].to_csv(equity_path)
+        print(f"Saved: {equity_path}")
+
+    pstats = study["portfolio_stats"]
+    summary_payload = {
+        "best_sma": int(base_cfg.sma_period),
+        "best_lookback": int(base_cfg.roll_lookback),
+        "best_skew": "OFF" if not base_cfg.use_skew_filter else base_cfg.skew_thresh,
+        "best_std_mult": base_cfg.std_mult,
+        "best_vol_filter": base_cfg.use_vol_filter,
+        "start_date": start_date,
+        "effective_eval_start": study["universe_quality"].get("effective_eval_start", start_date),
+        "archived_only": archived_only,
+        "tot_ret_pct": float(pstats.get("tot_ret_pct", 0.0)),
+        "ex_top1_tot_ret_pct": float(pstats.get("ex_top1_tot_ret_pct", 0.0)),
+        "top1_trade_ret_pct": float(pstats.get("top1_trade_ret_pct", 0.0)),
+        "top1_pnl_share_pct": float(pstats.get("top1_pnl_share_pct", 0.0)),
+        "sharpe": float(pstats.get("sharpe", 0.0)),
+        "win_rate_pct": float(pstats.get("win_rate_pct", 0.0)),
+        "max_dd_pct": float(pstats.get("max_dd_pct", 0.0)),
+        "n_trades": int(pstats.get("n_trades", 0)),
+        "n_events": int(len(study["events_df"])),
+        "universe_quality": study["universe_quality"],
+        "ablation_meta": ablation_meta,
+    }
+    summary_path = os.path.join(backtest_out_dir, "backtest_summary.json")
+    with open(summary_path, "w", encoding="utf-8") as f:
+        json.dump(summary_payload, f, indent=4, ensure_ascii=False)
+    print(f"Saved: {summary_path}")
+
+    if pf is not None and not pf.trades.records_readable.empty:
         trades_path = os.path.join(backtest_out_dir, "trades_log.csv")
-        trades_df.to_csv(trades_path, index=False)
+        pf.trades.records_readable.to_csv(trades_path, index=False)
         print(f"Saved: {trades_path}")
-        
-    print("Offline Backtest Optimization completed successfully!")
+
+    print("✅ Offline Research & Backtest completed successfully!")
+    return summary_payload
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Run corrected Crypto Momentum backtest & event study.")
+    parser.add_argument("--start-date", default="2025-01-01", help="Evaluation start date (YYYY-MM-DD).")
+    parser.add_argument("--offline", action="store_true", help="Do not call Binance API; use local CSVs only.")
+    parser.add_argument("--archived-only", action="store_true", help="Evaluate strictly on archived daily_universe.json days.")
+    parser.add_argument("--top-n", type=int, default=20, help="Point-in-time Top-N universe size.")
+    parser.add_argument("--data-root", default=None, help="Optional custom data/crypto directory.")
+    args = parser.parse_args()
+
+    run_offline_backtest(
+        start_date=args.start_date,
+        offline=args.offline,
+        archived_only=args.archived_only,
+        top_n=args.top_n,
+        data_root=args.data_root,
+    )
+
 
 if __name__ == "__main__":
-    run_offline_backtest()
+    main()

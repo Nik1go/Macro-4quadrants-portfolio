@@ -21,7 +21,10 @@ from airflow.operators.bash import BashOperator
 
 # === Dynamic Paths Configuration ===
 AIRFLOW_HOME = os.environ.get('AIRFLOW_HOME')
-PROJECT_ROOT = os.path.abspath(os.path.join(AIRFLOW_HOME, '..'))
+if AIRFLOW_HOME:
+    PROJECT_ROOT = os.path.abspath(os.path.join(AIRFLOW_HOME, '..'))
+else:
+    PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Add project paths for module imports
 MOMENTUM_DIR = os.path.join(PROJECT_ROOT, 'streamlit_app', 'momentum_BTC')
@@ -49,18 +52,19 @@ default_args = {
 # === Task Functions ===
 
 def task_fetch_data(**kwargs):
-    """Task 1: Fetch crypto data from Binance."""
+    """Task 1: Fetch strictly CLOSED crypto daily candles from Binance (re-reading yesterday + overlap)."""
     from data_fetcher import fetch_all_crypto_data
 
     print("=" * 60)
-    print("TASK 1: Fetching crypto data from Binance...")
+    print("TASK 1: Fetching closed crypto klines from Binance (00:05 UTC safe)...")
     print("=" * 60)
 
-    results = fetch_all_crypto_data(start_date=START_DATE)
+    results = fetch_all_crypto_data(start_date=START_DATE, overlap_days=3, resume=True)
 
     n_usdt = len(results.get("ALT_USDT", {}))
     n_btc = len(results.get("ALT_BTC", {}))
-    print(f"\n✅ Fetch complete: {n_usdt} USDT pairs, {n_btc} BTC pairs")
+    closed_dt = results.get("target_closed_date", "N/A")
+    print(f"\n✅ Fetch complete up to closed day {closed_dt}: {n_usdt} USDT pairs, {n_btc} BTC pairs")
 
     return results
 
@@ -286,10 +290,10 @@ with DAG(
         python_callable=task_update_monitoring,
     )
 
-    # Weekly offline backtest generator (Runs on Sundays by default or when externally triggered via UI)
+    # Offline research & backtest generator (uses the freshly synced local CSVs without double-fetching)
     run_offline_backtest = BashOperator(
         task_id='generate_offline_backtest',
-        bash_command=f'python {os.path.join(PROJECT_ROOT, "streamlit_app", "momentum_BTC", "backtest", "run_backtest.py")}',
+        bash_command=f'{sys.executable} {os.path.join(PROJECT_ROOT, "streamlit_app", "momentum_BTC", "backtest", "run_backtest.py")} --offline',
     )
 
     # Task dependencies: linear pipeline

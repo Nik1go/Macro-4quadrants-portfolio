@@ -1,11 +1,6 @@
 """
 Signal Generation Module for Crypto Momentum Strategy.
-Evaluates Long/Short entry and exit conditions daily.
-
-Long Entry:  BTC bullish (5D ret > median + 1σ) + BTC > SMA 3d + ALT/BTC > SMA 5d → best 3D alt
-Short Entry: BTC bearish (5D ret < median - 1σ) + BTC < SMA 3d + ALT/BTC < SMA 5d → worst 3D alt
-Long Exit:   asset underperf basket 3d OR BTC < SMA 3d
-Short Exit:  asset outperf basket 3d OR BTC > SMA 3d
+Evaluates Long/Short entry and exit conditions daily on strictly closed candles.
 """
 
 import os
@@ -13,42 +8,70 @@ import json
 import logging
 import pandas as pd
 import numpy as np
-from datetime import datetime
+from datetime import datetime, timezone
 
 logger = logging.getLogger(__name__)
 
 
-def _get_signals_dir():
-    """Resolve signals output directory."""
+def _get_crypto_dir():
     current_dir = os.path.dirname(os.path.abspath(__file__))
     project_root = os.path.dirname(os.path.dirname(os.path.dirname(current_dir)))
-    signals_dir = os.path.join(project_root, "data", "crypto", "signals")
+    return os.path.join(project_root, "data", "crypto")
+
+
+def _get_signals_dir():
+    signals_dir = os.path.join(_get_crypto_dir(), "signals")
     os.makedirs(signals_dir, exist_ok=True)
     return signals_dir
 
 
 def _get_state_path():
-    """Resolve state.json path."""
-    current_dir = os.path.dirname(os.path.abspath(__file__))
-    project_root = os.path.dirname(os.path.dirname(os.path.dirname(current_dir)))
-    return os.path.join(project_root, "data", "crypto", "state.json")
+    return os.path.join(_get_crypto_dir(), "state.json")
+
+
+def _load_active_daily_universe(date_str: str):
+    """Return archived USDT symbols for `date_str` if present in `daily_universe.json`."""
+    univ_path = os.path.join(_get_crypto_dir(), "daily_universe.json")
+    if not os.path.exists(univ_path):
+        return None
+    try:
+        with open(univ_path, "r", encoding="utf-8") as f:
+            du = json.load(f)
+        if date_str in du:
+            return set(du[date_str].get("usdt_symbols", []))
+    except Exception:
+        pass
+    return None
+
+
+def _is_fresh_symbol(indicators, today, usdt_sym: str, btc_sym: str = None) -> bool:
+    """Verify the symbol genuinely traded on `today` (not a forward-filled stale/delisted row)."""
+    fm_usdt = indicators.get("fresh_usdt_mask")
+    if fm_usdt is not None and not fm_usdt.empty:
+        if usdt_sym not in fm_usdt.columns or today not in fm_usdt.index or not bool(fm_usdt.at[today, usdt_sym]):
+            return False
+    if btc_sym is not None:
+        fm_btc = indicators.get("fresh_btc_mask")
+        if fm_btc is not None and not fm_btc.empty:
+            if btc_sym not in fm_btc.columns or today not in fm_btc.index or not bool(fm_btc.at[today, btc_sym]):
+                return False
+    return True
 
 
 def load_state():
     """Load current portfolio state from state.json."""
     state_path = _get_state_path()
     default_state = {
-        "positions": [],          # List of open positions
-        "cash": 10000.0,          # Available cash
+        "positions": [],
+        "cash": 10000.0,
         "initial_cash": 10000.0,
-        "realized_pnl": 0.0,      # Cumulative realized PnL from closed trades
-        "underperf_streaks": {},  # {symbol: consecutive underperf days}
+        "realized_pnl": 0.0,
+        "underperf_streaks": {},
     }
     if os.path.exists(state_path):
         try:
-            with open(state_path, "r") as f:
+            with open(state_path, "r", encoding="utf-8") as f:
                 loaded = json.load(f)
-            # Migrate old states without realized_pnl
             if "realized_pnl" not in loaded:
                 loaded["realized_pnl"] = 0.0
             return loaded
@@ -61,39 +84,35 @@ def save_state(state):
     """Save current portfolio state to state.json."""
     state_path = _get_state_path()
     os.makedirs(os.path.dirname(state_path), exist_ok=True)
-    with open(state_path, "w") as f:
+    with open(state_path, "w", encoding="utf-8") as f:
         json.dump(state, f, indent=2, default=str)
 
 
 def evaluate_exits(state, indicators, today_idx):
     """
-    Evaluate exit conditions for all open positions.
-    
-    Returns list of exit signals: [{"symbol": ..., "side": ..., "reason": ...}]
+    Evaluate exit conditions for all open positions on closed candle `today`.
+    Avoids fictitious exits on stale/forward-filled prices; if a held asset has been
+    genuinely delisted (missing fresh bar), exits cleanly at last valid close.
     """
     exits = []
     today = indicators["ret_daily"].index[today_idx]
 
     for pos in state["positions"]:
         symbol = pos["symbol"]
-        side = pos["side"]  # "long" or "short"
+        side = pos["side"]
         streak_key = f"{symbol}_{side}"
 
-        # Get today's return for this asset vs basket
-        if symbol in indicators["ret_daily"].columns:
-            asset_ret = indicators["ret_daily"].at[today, symbol]
-            basket_ret = indicators["basket_avg_ret"].iloc[today_idx]
-        else:
-            # Symbol removed from universe — force exit
-            exits.append({"symbol": symbol, "side": side, "reason": "symbol_delisted"})
+        if symbol not in indicators["alt_usdt_closes"].columns or not _is_fresh_symbol(indicators, today, symbol):
+            exits.append({"symbol": symbol, "side": side, "reason": "symbol_delisted_or_stale"})
             continue
+
+        asset_ret = indicators["ret_daily"].at[today, symbol] if symbol in indicators["ret_daily"].columns else np.nan
+        basket_ret = indicators["basket_avg_ret"].iloc[today_idx]
 
         if pd.isna(asset_ret) or pd.isna(basket_ret):
             continue
 
-        # ── LONG EXIT ──
         if side == "long":
-            # Momentum stop: underperforms basket 3 consecutive days
             if asset_ret < basket_ret:
                 state["underperf_streaks"][streak_key] = state["underperf_streaks"].get(streak_key, 0) + 1
             else:
@@ -103,22 +122,23 @@ def evaluate_exits(state, indicators, today_idx):
                 exits.append({"symbol": symbol, "side": side, "reason": "momentum_stop_underperf"})
                 continue
 
-            # BTC trend stop: BTC < SMA 2 consecutive days
-            if indicators["btc_below_sma_2d"].iloc[today_idx]:
+            if bool(indicators["btc_below_sma_2d"].iloc[today_idx]):
                 exits.append({"symbol": symbol, "side": side, "reason": "btc_trend_stop"})
                 continue
 
-            # ATR trailing stop (2.0x ATR)
             current_price = indicators["alt_usdt_closes"].at[today, symbol]
-            pos["peak"] = max(pos.get("peak", current_price), current_price)
-            atr_val = indicators["alt_atr"].at[today, symbol] if symbol in indicators["alt_atr"].columns else None
-            if atr_val and current_price < (pos["peak"] - 2.0 * atr_val):
-                exits.append({"symbol": symbol, "side": side, "reason": "atr_trailing_stop"})
-                continue
+            if pd.notna(current_price):
+                pos["peak"] = max(pos.get("peak", current_price), current_price)
+                atr_val = (
+                    indicators["alt_atr"].at[today, symbol]
+                    if (not indicators["alt_atr"].empty and symbol in indicators["alt_atr"].columns and today in indicators["alt_atr"].index)
+                    else np.nan
+                )
+                if pd.notna(atr_val) and atr_val > 0 and current_price < (pos["peak"] - 2.0 * atr_val):
+                    exits.append({"symbol": symbol, "side": side, "reason": "atr_trailing_stop"})
+                    continue
 
-        # ── SHORT EXIT ──
         elif side == "short":
-            # Momentum stop: outperforms basket 3 consecutive days
             if asset_ret > basket_ret:
                 state["underperf_streaks"][streak_key] = state["underperf_streaks"].get(streak_key, 0) + 1
             else:
@@ -128,31 +148,29 @@ def evaluate_exits(state, indicators, today_idx):
                 exits.append({"symbol": symbol, "side": side, "reason": "momentum_stop_outperf"})
                 continue
 
-            # BTC trend stop: BTC > SMA 2 consecutive days
-            if indicators["btc_above_sma_2d"].iloc[today_idx]:
+            if bool(indicators["btc_above_sma_2d"].iloc[today_idx]):
                 exits.append({"symbol": symbol, "side": side, "reason": "btc_trend_stop"})
                 continue
 
-            # ATR trailing stop (2.0x ATR)
             current_price = indicators["alt_usdt_closes"].at[today, symbol]
-            pos["trough"] = min(pos.get("trough", current_price), current_price)
-            atr_val = indicators["alt_atr"].at[today, symbol] if symbol in indicators["alt_atr"].columns else None
-            if atr_val and current_price > (pos["trough"] + 2.0 * atr_val):
-                exits.append({"symbol": symbol, "side": side, "reason": "atr_trailing_stop"})
-                continue
+            if pd.notna(current_price):
+                pos["trough"] = min(pos.get("trough", current_price), current_price)
+                atr_val = (
+                    indicators["alt_atr"].at[today, symbol]
+                    if (not indicators["alt_atr"].empty and symbol in indicators["alt_atr"].columns and today in indicators["alt_atr"].index)
+                    else np.nan
+                )
+                if pd.notna(atr_val) and atr_val > 0 and current_price > (pos["trough"] + 2.0 * atr_val):
+                    exits.append({"symbol": symbol, "side": side, "reason": "atr_trailing_stop"})
+                    continue
 
     return exits
 
 
-def evaluate_long_entry(indicators, today_idx, alt_btc_cols):
-    """
-    Evaluate long entry conditions.
-    
-    Returns: {"symbol": best_alt, "side": "long"} or None
-    """
+def evaluate_long_entry(indicators, today_idx, alt_btc_cols, active_usdt_set=None):
+    """Evaluate long entry conditions on closed candle `today`."""
     today = indicators["btc_ret_5d"].index[today_idx]
 
-    # BTC conditions
     btc_ret = indicators["btc_ret_5d"].iloc[today_idx]
     btc_med = indicators["btc_median"].iloc[today_idx]
     btc_std_val = indicators["btc_std"].iloc[today_idx]
@@ -161,63 +179,55 @@ def evaluate_long_entry(indicators, today_idx, alt_btc_cols):
     if pd.isna(btc_ret) or pd.isna(btc_med) or pd.isna(btc_std_val) or pd.isna(btc_skew):
         return None
 
-    # Condition 1A: Regime Filter (Distribution Skewness must lean positive/bullish)
     if btc_skew <= 0.15:
-        logger.info(f"[BTC] Conditions Long ignorées : Skewness ({btc_skew:.2f}) <= 0.15 (Régime Asymétrique Faible/Baissier).")
+        logger.info(f"[BTC] Conditions Long ignorées : Skewness ({btc_skew:.2f}) <= 0.15.")
         return None
 
-    # Condition 1B: Volume Confirmation (BTC volume > SMA20 of volume)
     if "btc_vol_confirm" in indicators:
         vol_ok = indicators["btc_vol_confirm"].iloc[today_idx]
-        if pd.notna(vol_ok) and not vol_ok:
-            logger.info(f"[BTC] Conditions Long ignorées : Volume BTC insuffisant (pas de confirmation institutionnelle).")
+        if pd.notna(vol_ok) and not bool(vol_ok):
+            logger.info("[BTC] Conditions Long ignorées : Volume BTC insuffisant.")
             return None
 
-    # Condition 1B: Momentum Trigger (BTC 5D return > median + 0.5σ)
     if btc_ret <= (btc_med + 0.5 * btc_std_val):
         return None
 
-    # Condition 2: BTC > SMA for 2 consecutive days
-    if not indicators["btc_above_sma_2d"].iloc[today_idx]:
+    if not bool(indicators["btc_above_sma_2d"].iloc[today_idx]):
         return None
 
-    # Condition 3: Filter altcoins where ALT/BTC > SMA for 2 consecutive days
     filtered_alts = []
     for alt_btc_sym in alt_btc_cols:
+        if not alt_btc_sym.endswith("BTC"):
+            continue
+        usdt_sym = alt_btc_sym[:-3] + "USDT"
+        if active_usdt_set is not None and usdt_sym not in active_usdt_set:
+            continue
+        if not _is_fresh_symbol(indicators, today, usdt_sym, alt_btc_sym):
+            continue
         if alt_btc_sym in indicators["alt_btc_above_sma_2d"].columns:
-            if indicators["alt_btc_above_sma_2d"].at[today, alt_btc_sym]:
-                # Convert ALT/BTC symbol to USDT symbol (e.g., ETHBTC → ETHUSDT)
-                usdt_sym = alt_btc_sym.replace("BTC", "USDT")
+            if bool(indicators["alt_btc_above_sma_2d"].at[today, alt_btc_sym]):
                 if usdt_sym in indicators["ret_3d"].columns:
                     filtered_alts.append(usdt_sym)
 
     if not filtered_alts:
-        print("   🟢 LONG: BTC conditions met ✅ but NO altcoin passes ALT/BTC > SMA (5d) filter")
+        print("   🟢 LONG: BTC conditions met ✅ but NO active altcoin passes ALT/BTC > SMA (2d)")
         return None
 
-    # Condition 4: Select best 3D return among filtered
-    ret_3d_today = indicators["ret_3d"].loc[today, filtered_alts]
-    ret_3d_today = ret_3d_today.dropna()
+    ret_3d_today = indicators["ret_3d"].loc[today, filtered_alts].dropna()
     if ret_3d_today.empty:
         return None
 
-    # Log the filtered basket with returns
     ret_sorted = ret_3d_today.sort_values(ascending=False)
-    print(f"   🟢 LONG BASKET — {len(ret_sorted)} altcoins pass ALT/BTC > SMA (2d):")
+    print(f"   🟢 LONG BASKET — {len(ret_sorted)} active altcoins pass ALT/BTC > SMA (2d):")
     for sym, ret in ret_sorted.items():
         print(f"      {'→' if sym == ret_sorted.index[0] else ' '} {sym:<12s}  3D ret: {ret:+.2%}")
 
     best_alt = ret_sorted.index[0]
-    print(f"   ✅ SELECTED: {best_alt} (best 3D: {ret_sorted.iloc[0]:+.2%})")
     return {"symbol": best_alt, "side": "long", "ret_3d": float(ret_sorted.iloc[0])}
 
 
-def evaluate_short_entry(indicators, today_idx, alt_btc_cols):
-    """
-    Evaluate short entry conditions (mirror of long).
-    
-    Returns: {"symbol": worst_alt, "side": "short"} or None
-    """
+def evaluate_short_entry(indicators, today_idx, alt_btc_cols, active_usdt_set=None):
+    """Evaluate short entry conditions on closed candle `today`."""
     today = indicators["btc_ret_5d"].index[today_idx]
 
     btc_ret = indicators["btc_ret_5d"].iloc[today_idx]
@@ -228,79 +238,75 @@ def evaluate_short_entry(indicators, today_idx, alt_btc_cols):
     if pd.isna(btc_ret) or pd.isna(btc_med) or pd.isna(btc_std_val) or pd.isna(btc_skew):
         return None
 
-    # Condition 1A: Regime Filter (Distribution Skewness must lean negative/bearish)
     if btc_skew >= -0.15:
-        logger.info(f"[BTC] Conditions Short ignorées : Skewness ({btc_skew:.2f}) >= -0.15 (Régime Asymétrique Faible/Haussier).")
+        logger.info(f"[BTC] Conditions Short ignorées : Skewness ({btc_skew:.2f}) >= -0.15.")
         return None
 
-    # Condition 1B: Volume Confirmation (BTC volume > SMA20 of volume)
     if "btc_vol_confirm" in indicators:
         vol_ok = indicators["btc_vol_confirm"].iloc[today_idx]
-        if pd.notna(vol_ok) and not vol_ok:
-            logger.info(f"[BTC] Conditions Short ignorées : Volume BTC insuffisant (pas de confirmation institutionnelle).")
+        if pd.notna(vol_ok) and not bool(vol_ok):
+            logger.info("[BTC] Conditions Short ignorées : Volume BTC insuffisant.")
             return None
 
-    # Condition 1B: Momentum Trigger (BTC 5D return < median - 0.5σ)
     if btc_ret >= (btc_med - 0.5 * btc_std_val):
         return None
 
-    # Condition 2: BTC < SMA for 2 consecutive days
-    if not indicators["btc_below_sma_2d"].iloc[today_idx]:
+    if not bool(indicators["btc_below_sma_2d"].iloc[today_idx]):
         return None
 
-    # Condition 3: Filter altcoins where ALT/BTC < SMA for 2 consecutive days
     filtered_alts = []
     for alt_btc_sym in alt_btc_cols:
+        if not alt_btc_sym.endswith("BTC"):
+            continue
+        usdt_sym = alt_btc_sym[:-3] + "USDT"
+        if active_usdt_set is not None and usdt_sym not in active_usdt_set:
+            continue
+        if not _is_fresh_symbol(indicators, today, usdt_sym, alt_btc_sym):
+            continue
         if alt_btc_sym in indicators["alt_btc_below_sma_2d"].columns:
-            if indicators["alt_btc_below_sma_2d"].at[today, alt_btc_sym]:
-                usdt_sym = alt_btc_sym.replace("BTC", "USDT")
+            if bool(indicators["alt_btc_below_sma_2d"].at[today, alt_btc_sym]):
                 if usdt_sym in indicators["ret_3d"].columns:
                     filtered_alts.append(usdt_sym)
 
     if not filtered_alts:
-        print("   🔴 SHORT: BTC conditions met ✅ but NO altcoin passes ALT/BTC < SMA (5d) filter")
+        print("   🔴 SHORT: BTC conditions met ✅ but NO active altcoin passes ALT/BTC < SMA (2d)")
         return None
 
-    # Condition 4: Select worst 3D return (most abandoned)
-    ret_3d_today = indicators["ret_3d"].loc[today, filtered_alts]
-    ret_3d_today = ret_3d_today.dropna()
+    ret_3d_today = indicators["ret_3d"].loc[today, filtered_alts].dropna()
     if ret_3d_today.empty:
         return None
 
-    # Log the filtered basket with returns
     ret_sorted = ret_3d_today.sort_values(ascending=True)
-    print(f"   🔴 SHORT BASKET — {len(ret_sorted)} altcoins pass ALT/BTC < SMA (2d):")
+    print(f"   🔴 SHORT BASKET — {len(ret_sorted)} active altcoins pass ALT/BTC < SMA (2d):")
     for sym, ret in ret_sorted.items():
         print(f"      {'→' if sym == ret_sorted.index[0] else ' '} {sym:<12s}  3D ret: {ret:+.2%}")
 
     worst_alt = ret_sorted.index[0]
-    print(f"   ✅ SELECTED: {worst_alt} (worst 3D: {ret_sorted.iloc[0]:+.2%})")
     return {"symbol": worst_alt, "side": "short", "ret_3d": float(ret_sorted.iloc[0])}
 
 
 def generate_daily_signals(indicators, state=None):
     """
-    Main function: evaluate today's signals.
-    Called by the DAG or dry-run script.
-    
-    Args:
-        indicators: dict from calc_indicators.compute_all_indicators()
-        state: portfolio state (loaded from state.json). If None, loads from disk.
-        
-    Returns:
-        signal_report: dict with exits, entries, updated state
+    Evaluate signals on the latest CLOSED daily candle (`signal_candle_date = J-1`),
+    observed when the DAG executes at `J 00:05 UTC`.
+    Position sizing: 100% of available cash on 1 single position (no Kelly, no automatic BTC hedge).
     """
     if state is None:
         state = load_state()
 
     today_idx = len(indicators["btc_ret_5d"]) - 1
     today = indicators["btc_ret_5d"].index[today_idx]
-    today_str = str(today.date()) if hasattr(today, 'date') else str(today)[:10]
+    signal_candle_str = str(today.date()) if hasattr(today, "date") else str(today)[:10]
+    decision_utc_str = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
+    active_usdt_set = _load_active_daily_universe(signal_candle_str)
     alt_btc_cols = list(indicators["alt_btc_closes"].columns) if "alt_btc_closes" in indicators else []
 
     report = {
-        "date": today_str,
+        "date": signal_candle_str,
+        "signal_candle_date": signal_candle_str,
+        "decision_timestamp_utc": decision_utc_str,
+        "sizing_mode": "100pct_single_slot_no_kelly",
         "exits": [],
         "entries": [],
         "btc_close": float(indicators["btc_close"].iloc[today_idx]) if pd.notna(indicators["btc_close"].iloc[today_idx]) else None,
@@ -308,76 +314,70 @@ def generate_daily_signals(indicators, state=None):
         "btc_ret_5d": float(indicators["btc_ret_5d"].iloc[today_idx]) if pd.notna(indicators["btc_ret_5d"].iloc[today_idx]) else None,
     }
 
-    # ── STEP 1: Evaluate exits on open positions ──
+    # STEP 1: Exits
     exit_signals = evaluate_exits(state, indicators, today_idx)
     for ex in exit_signals:
-        # Find the matching open position to compute exit value
         matched_pos = next(
             (p for p in state["positions"] if p["symbol"] == ex["symbol"] and p["side"] == ex["side"]),
-            None
+            None,
         )
         if matched_pos:
             symbol = ex["symbol"]
             qty = matched_pos.get("qty", 0)
             entry_price = matched_pos.get("entry_price", 0)
 
-            # Get current exit price from indicators
+            exit_price = None
             if symbol in indicators["alt_usdt_closes"].columns:
-                exit_price = float(indicators["alt_usdt_closes"].at[today, symbol])
-            else:
-                exit_price = entry_price  # fallback: no PnL if delisted
+                valid_series = indicators["alt_usdt_closes"][symbol].loc[:today].dropna()
+                if not valid_series.empty:
+                    exit_price = float(valid_series.iloc[-1])
+            if not exit_price:
+                exit_price = entry_price
 
-            # Compute position exit value and realized PnL
             if ex["side"] == "long":
                 trade_pnl = (exit_price - entry_price) * qty
-                exit_value = entry_price * qty + trade_pnl  # = exit_price * qty
-            else:  # short: profit when price drops
+                exit_value = entry_price * qty + trade_pnl
+            else:
                 trade_pnl = (entry_price - exit_price) * qty
                 exit_value = entry_price * qty + trade_pnl
 
-            # Restore cash with exit value (initial notional + PnL)
             state["cash"] += exit_value
             state["realized_pnl"] = state.get("realized_pnl", 0.0) + trade_pnl
 
-            # Enrich exit signal with prices for logging and execution
             ex["exit_price"] = round(exit_price, 8)
             ex["entry_price"] = round(entry_price, 8)
             ex["qty"] = round(qty, 6)
             ex["trade_pnl"] = round(trade_pnl, 4)
             ex["exit_value"] = round(exit_value, 4)
 
-            print(f"   💰 EXIT {ex['side'].upper()} {symbol}: "
-                  f"entry=${entry_price:.4f} exit=${exit_price:.4f} "
-                  f"qty={qty:.2f} PnL=${trade_pnl:+.2f} → cash back: ${exit_value:.2f}")
+            print(
+                f"   💰 EXIT {ex['side'].upper()} {symbol}: "
+                f"entry=${entry_price:.4f} exit=${exit_price:.4f} "
+                f"qty={qty:.2f} PnL=${trade_pnl:+.2f} → cash back: ${exit_value:.2f}"
+            )
 
         report["exits"].append(ex)
-        # Remove position from state
-        state["positions"] = [p for p in state["positions"] if not (p["symbol"] == ex["symbol"] and p["side"] == ex["side"])]
-        # Clean up streak
+        state["positions"] = [
+            p for p in state["positions"] if not (p["symbol"] == ex["symbol"] and p["side"] == ex["side"])
+        ]
         streak_key = f"{ex['symbol']}_{ex['side']}"
         state["underperf_streaks"].pop(streak_key, None)
 
-    # ── STEP 2: Evaluate entries if we have capacity ──
-    # ONLY 1 position total allowed in the portfolio (Long OR Short)
-    n_pos = len(state["positions"])
-
-    if n_pos == 0:
-        # Evaluate both side signals
-        long_signal = evaluate_long_entry(indicators, today_idx, alt_btc_cols)
-        short_signal = evaluate_short_entry(indicators, today_idx, alt_btc_cols)
-
-        # Prioritize Long if both occur (rare)
+    # STEP 2: Entries (1 single position max, 100% capital allocation)
+    if len(state["positions"]) == 0:
+        long_signal = evaluate_long_entry(indicators, today_idx, alt_btc_cols, active_usdt_set=active_usdt_set)
+        short_signal = evaluate_short_entry(indicators, today_idx, alt_btc_cols, active_usdt_set=active_usdt_set)
         signal = long_signal if long_signal else short_signal
 
         if signal:
             entry_price = float(indicators["alt_usdt_closes"].at[today, signal["symbol"]])
-            # 100% Allocation
             size_cash = state["cash"]
             qty = size_cash / entry_price if entry_price > 0 else 0
 
             signal["entry_price"] = entry_price
+            signal["price_reference"] = f"closed_candle_{signal_candle_str}_23h59_utc"
             signal["qty"] = qty
-            signal["entry_date"] = today_str
+            signal["entry_date"] = signal_candle_str
             signal["size_cash"] = size_cash
             report["entries"].append(signal)
 
@@ -386,23 +386,20 @@ def generate_daily_signals(indicators, state=None):
                 "side": signal["side"],
                 "entry_price": entry_price,
                 "qty": qty,
-                "entry_date": today_str,
+                "entry_date": signal_candle_str,
             }
             if signal["side"] == "long":
                 new_pos["peak"] = entry_price
             else:
                 new_pos["trough"] = entry_price
-                
+
             state["positions"].append(new_pos)
             state["cash"] -= size_cash
 
-    # Save signal report
     signals_dir = _get_signals_dir()
-    signal_path = os.path.join(signals_dir, f"{today_str}.json")
-    with open(signal_path, "w") as f:
+    signal_path = os.path.join(signals_dir, f"{signal_candle_str}.json")
+    with open(signal_path, "w", encoding="utf-8") as f:
         json.dump(report, f, indent=2, default=str)
 
-    # Save updated state
     save_state(state)
-
     return report, state

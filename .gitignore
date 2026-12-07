@@ -57,3 +57,10 @@ streamlit_app/ant_colony/cache/
 !streamlit_app/portfolio_risk/data/*.csv
 !streamlit_app/portfolio_risk/data/*.json
 !tests/test_risk_integration.py
+
+# Pairs trading: keep analysis imports and offline validation checks deployable.
+!streamlit_app/arbitrage/__init__.py
+!tests/test_pairs_analysis.py
+
+# Crypto momentum: keep offline validation checks deployable.
+!tests/test_crypto_momentum.py
