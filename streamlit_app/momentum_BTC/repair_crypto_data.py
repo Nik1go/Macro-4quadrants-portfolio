@@ -452,7 +452,7 @@ def repair_all_crypto_data(
         os.makedirs(backup_dir, exist_ok=True)
         shutil.copytree(alt_usdt_dir, os.path.join(backup_dir, "ALT_USDT"), dirs_exist_ok=True)
         shutil.copytree(alt_btc_dir, os.path.join(backup_dir, "ALT_BTC"), dirs_exist_ok=True)
-        print(f"📦 Backup created at: {backup_dir}")
+        print(f"Backup created at: {backup_dir}")
 
     # Refresh active top symbols + include all local historical CSVs
     usdt_master, btc_master = dfetch.fetch_top_symbols(

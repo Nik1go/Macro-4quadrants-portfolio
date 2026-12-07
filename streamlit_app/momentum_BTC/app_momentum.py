@@ -468,7 +468,7 @@ def render():
             )
             st.markdown("---")
 
-            with st.expander("📦 Export des données (ZIP de tables plates) & aperçu de l'univers Top-N", expanded=False):
+            with st.expander("Export des données (ZIP de tables plates) & aperçu de l'univers Top-N", expanded=False):
                 st.markdown(
                     "Génère un ZIP (prix, univers point-in-time, snapshots bruts, événements, trades, ablation, rapport de réparation) "
                     "à télécharger puis analyser en local. Les actifs délistés ou sortis du top y restent."
