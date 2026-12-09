@@ -726,6 +726,203 @@ def run_multi_horizon_cta_study(
     return pd.DataFrame(rows)
 
 
+def compute_btc_benchmark_attribution(
+    eq_df: pd.DataFrame,
+    btc_close: pd.Series,
+    init_cash: float = 10000.0,
+) -> Dict[str, float]:
+    """
+    Compute Alpha / Beta / Correlation / Up-Capture / Down-Capture of a strategy equity curve
+    against BTC Buy & Hold on the exact same daily timestamps.
+    """
+    if eq_df is None or eq_df.empty or "Momentum_Equity" not in eq_df.columns or btc_close is None or btc_close.empty:
+        return {
+            "beta_btc": np.nan,
+            "corr_btc": np.nan,
+            "alpha_ann_pct": np.nan,
+            "up_cap_pct": np.nan,
+            "down_cap_pct": np.nan,
+        }
+
+    s_eq = eq_df["Momentum_Equity"].astype(float).dropna()
+    if len(s_eq) < 10:
+        return {
+            "beta_btc": np.nan,
+            "corr_btc": np.nan,
+            "alpha_ann_pct": np.nan,
+            "up_cap_pct": np.nan,
+            "down_cap_pct": np.nan,
+        }
+
+    r_p = s_eq.pct_change()
+    r_p.iloc[0] = (s_eq.iloc[0] / float(init_cash)) - 1.0
+    r_b = btc_close.astype(float).pct_change().reindex(r_p.index)
+    aligned = pd.DataFrame({"p": r_p, "b": r_b}).dropna()
+    if len(aligned) < 10 or aligned["b"].std(ddof=1) <= 1e-12:
+        return {
+            "beta_btc": np.nan,
+            "corr_btc": np.nan,
+            "alpha_ann_pct": np.nan,
+            "up_cap_pct": np.nan,
+            "down_cap_pct": np.nan,
+        }
+
+    p = aligned["p"].values
+    b = aligned["b"].values
+    var_b = float(np.var(b, ddof=1))
+    cov_pb = float(np.cov(p, b, ddof=1)[0, 1])
+    beta = cov_pb / var_b if var_b > 1e-12 else 0.0
+    corr = float(np.corrcoef(p, b)[0, 1]) if np.std(p, ddof=1) > 1e-12 else 0.0
+    alpha_ann = (float(np.mean(p)) - beta * float(np.mean(b))) * 365.0 * 100.0
+
+    up_mask = b > 0.0
+    dn_mask = b < 0.0
+    up_cap = (float(np.mean(p[up_mask])) / float(np.mean(b[up_mask]))) * 100.0 if up_mask.any() and abs(float(np.mean(b[up_mask]))) > 1e-12 else np.nan
+    dn_cap = (float(np.mean(p[dn_mask])) / float(np.mean(b[dn_mask]))) * 100.0 if dn_mask.any() and abs(float(np.mean(b[dn_mask]))) > 1e-12 else np.nan
+
+    return {
+        "beta_btc": round(beta, 3),
+        "corr_btc": round(corr, 3),
+        "alpha_ann_pct": round(alpha_ann, 2),
+        "up_cap_pct": round(up_cap, 1) if pd.notna(up_cap) else np.nan,
+        "down_cap_pct": round(dn_cap, 1) if pd.notna(dn_cap) else np.nan,
+    }
+
+
+def run_sma_plateau_and_btc_attribution(
+    panel: es.MarketPanel,
+    start_date: str,
+    end_date: Optional[str] = None,
+    archived_only: bool = False,
+    sma_values: Tuple[int, ...] = (30, 40, 50, 60, 75, 90),
+    init_cash: float = 10000.0,
+) -> pd.DataFrame:
+    """
+    Evaluate SMA stability plateau (`30..90`) for our Long-Spot-BTC / Short-Perp-Alts architecture
+    (`M11` raw 14d & `M12` risk-adjusted 30d), plus zero-overfit Equal-Weight Multi-SMA Ensembles
+    (`40/60/80`) and full Alpha / Beta / Up-Capture / Down-Capture attribution vs BTC Buy & Hold
+    on 100% IDENTICAL common evaluation dates.
+    """
+    has_1h = panel.hourly_data_dir is not None and os.path.isdir(panel.hourly_data_dir)
+    has_funding = panel.funding_daily is not None and not panel.funding_daily.empty
+
+    max_sma = max(sma_values)
+    common_dates, _, _ = es.resolve_common_eval_dates(
+        panel,
+        start_date=start_date,
+        end_date=end_date,
+        required_warmup_bars=max_sma + 15,
+    )
+    if len(common_dates) == 0:
+        return pd.DataFrame()
+
+    btc_close = panel.usdt_close["BTCUSDT"]
+    btc_sub = btc_close.reindex(common_dates).dropna()
+    btc_eq = float(init_cash) * (btc_sub / float(btc_sub.iloc[0]))
+    btc_eq_df = pd.DataFrame({"Momentum_Equity": btc_eq})
+    btc_stats = es.compute_portfolio_metrics(btc_eq_df, pd.DataFrame(), init_cash=init_cash)
+    btc_ret_tot = float(btc_stats.get("tot_ret_pct", 0.0))
+    btc_dd = float(btc_stats.get("max_dd_pct", 0.0))
+
+    rows: List[dict] = []
+    btc_row = {
+        "variant": "0_Benchmark_BTC_BuyAndHold",
+        "total_return_pct": btc_ret_tot,
+        "sharpe": btc_stats.get("sharpe", 0.0),
+        "calmar": round(btc_ret_tot / btc_dd, 2) if btc_dd > 1e-6 else 0.0,
+        "max_dd_pct": btc_dd,
+        "n_trades": 1,
+        "win_rate_pct": np.nan,
+        "profit_factor": np.nan,
+        "ex_top1_return_pct": np.nan,
+        "funding_pnl_usd": 0.0,
+        "beta_btc": 1.0,
+        "corr_btc": 1.0,
+        "alpha_ann_pct": 0.0,
+        "up_cap_pct": 100.0,
+        "down_cap_pct": 100.0,
+    }
+    btc_row.update(_yearly_returns_from_equity(btc_eq_df, init_cash=init_cash))
+    rows.append(btc_row)
+
+    base_tpl = es.StrategyConfig(
+        start_date=start_date,
+        end_date=end_date,
+        archived_only=archived_only,
+        allow_long=True,
+        allow_short=True,
+        basket_size=6,
+        long_btc_only=True,
+        use_skew_filter=False,
+        use_vol_filter=False,
+        use_btc_move_filter=False,
+        use_btc_trend_filter=True,
+        use_alt_btc_filter=True,
+        use_confirm_days=True,
+        use_alt_ranking=True,
+        entry_mode="regime_3state",
+        exit_mode="catastrophe_plus_regime",
+        use_atr_stop=True,
+        use_hourly_stops=has_1h,
+        catastrophe_atr_mult=4.0,
+        use_basket_stop=False,
+        use_vol_targeting=True,
+        target_ann_vol=0.50,
+        use_funding_pnl=has_funding,
+        spot_long_zero_funding=True,
+        use_funding_filter=has_funding,
+        min_short_funding_3d_ann=-0.20,
+    )
+
+    for rank_lbl, rk_w, rk_m in [("M11_Raw14", 14, "raw"), ("M12_RiskAdj30", 30, "risk_adj")]:
+        eq_by_sma: Dict[int, pd.DataFrame] = {}
+        for sma_p in sma_values:
+            cfg = replace(base_tpl, sma_period=int(sma_p), alt_rank_window=rk_w, alt_rank_mode=rk_m)
+            res = es.run_event_and_portfolio_study(panel, cfg, forced_eval_dates=common_dates, compute_ci=False)
+            eq_by_sma[int(sma_p)] = res["equity_df"]
+            attr = compute_btc_benchmark_attribution(res["equity_df"], btc_close, init_cash=init_cash)
+            yr_rets = _yearly_returns_from_equity(res["equity_df"], init_cash=init_cash)
+            extra = dict(attr)
+            extra.update(yr_rets)
+            row = _extract_row(f"{rank_lbl}_SMA{sma_p}", res, extra=extra)
+            row.pop("n_1h_stops", None)
+            rows.append(row)
+
+        # Zero-overfit CTA Ensemble: equal-weight daily return blend across SMA 40 / 60 / 80 (or closest available)
+        ens_smas = [s for s in (40, 60, 75) if s in eq_by_sma and not eq_by_sma[s].empty]
+        if len(ens_smas) >= 2:
+            ret_cols = []
+            for s in ens_smas:
+                se = eq_by_sma[s]["Momentum_Equity"].astype(float)
+                sr = se.pct_change()
+                sr.iloc[0] = (se.iloc[0] / float(init_cash)) - 1.0
+                ret_cols.append(sr.rename(f"s{s}"))
+            ens_ret = pd.concat(ret_cols, axis=1).mean(axis=1).dropna()
+            ens_eq = float(init_cash) * (1.0 + ens_ret).cumprod()
+            ens_eq_df = pd.DataFrame({"Momentum_Equity": ens_eq})
+            ens_stats = es.compute_portfolio_metrics(ens_eq_df, pd.DataFrame(), init_cash=init_cash)
+            ens_tot = float(ens_stats.get("tot_ret_pct", 0.0))
+            ens_dd = float(ens_stats.get("max_dd_pct", 0.0))
+            ens_attr = compute_btc_benchmark_attribution(ens_eq_df, btc_close, init_cash=init_cash)
+            ens_row = {
+                "variant": f"{rank_lbl}_Ensemble_{'_'.join(str(x) for x in ens_smas)}",
+                "total_return_pct": ens_tot,
+                "sharpe": ens_stats.get("sharpe", 0.0),
+                "calmar": round(ens_tot / ens_dd, 2) if ens_dd > 1e-6 else 0.0,
+                "max_dd_pct": ens_dd,
+                "n_trades": np.nan,
+                "win_rate_pct": np.nan,
+                "profit_factor": np.nan,
+                "ex_top1_return_pct": np.nan,
+                "funding_pnl_usd": np.nan,
+            }
+            ens_row.update(ens_attr)
+            ens_row.update(_yearly_returns_from_equity(ens_eq_df, init_cash=init_cash))
+            rows.append(ens_row)
+
+    return pd.DataFrame(rows)
+
+
 def _candidate_grid() -> List[Dict[str, object]]:
     """
     Compact, economically grounded Multi-Horizon CTA Walk-Forward grid (12 configs).
@@ -1073,8 +1270,9 @@ def run_full_walkforward_suite(
     output_dir: Optional[str] = None,
     skip_walkforward: bool = False,
     cta_only: bool = False,
+    sma_plateau_only: bool = False,
 ) -> Dict[str, object]:
-    """Run studies (Horizons, Tool Selection, Futures Ablation, Multi-Horizon CTA, Strict Walk-Forward) and save outputs."""
+    """Run studies (Horizons, Tool Selection, Futures Ablation, Multi-Horizon CTA, SMA Plateau, Strict Walk-Forward) and save outputs."""
     if data_dir is not None and os.path.exists(os.path.join(data_dir, "prices_usdt_daily.csv")):
         panel = load_panel_from_export_dir(data_dir)
     else:
@@ -1106,8 +1304,10 @@ def run_full_walkforward_suite(
     horizon_df = pd.DataFrame()
     tools_df = pd.DataFrame()
     futures_df = pd.DataFrame()
+    cta_df = pd.DataFrame()
+    plateau_df = pd.DataFrame()
 
-    if not cta_only:
+    if not cta_only and not sma_plateau_only:
         base_cfg = es.StrategyConfig(
             start_date=start_date,
             end_date=end_date,
@@ -1120,33 +1320,41 @@ def run_full_walkforward_suite(
             use_funding_pnl=has_funding,
         )
 
-        print("\n[1/5] Running Altcoin Ranking Horizon Sweep (3d / 7d / 14d / 21d / 30d)...")
+        print("\n[1/6] Running Altcoin Ranking Horizon Sweep (3d / 7d / 14d / 21d / 30d)...")
         horizon_df = run_horizon_sweep(panel, base_cfg)
         print(horizon_df.to_string(index=False))
 
-        print("\n[2/5] Running Isolated Tool Selection Study (vs Passive Benchmarks)...")
+        print("\n[2/6] Running Isolated Tool Selection Study (vs Passive Benchmarks)...")
         tools_df, _ = run_tool_selection_study(
             panel, start_date=start_date, end_date=end_date, archived_only=archived_only
         )
         print(tools_df.to_string(index=False))
 
-        print("\n[3/5] Running Futures Derivatives Ablation (Crowded-Long Funding, Whales, Retails, OI)...")
+        print("\n[3/6] Running Futures Derivatives Ablation (Crowded-Long Funding, Whales, Retails, OI)...")
         futures_df = run_futures_derivatives_ablation(
             panel, start_date=start_date, end_date=end_date, archived_only=archived_only
         )
         print(futures_df.to_string(index=False))
 
-    print("\n[4/5] Running Multi-Horizon CTA Consensus & Risk-Adjusted Momentum Study (M0..M12, Spot-Long / Perp-Short)...")
-    cta_df = run_multi_horizon_cta_study(
-        panel, start_date=start_date, end_date=end_date, archived_only=archived_only
-    )
-    print(cta_df.to_string(index=False))
+    if not sma_plateau_only:
+        print("\n[4/6] Running Multi-Horizon CTA Consensus & Risk-Adjusted Momentum Study (M0..M12, Spot-Long / Perp-Short)...")
+        cta_df = run_multi_horizon_cta_study(
+            panel, start_date=start_date, end_date=end_date, archived_only=archived_only
+        )
+        print(cta_df.to_string(index=False))
 
-    if skip_walkforward or cta_only:
+    if sma_plateau_only or (not cta_only):
+        print("\n[5/6] Running SMA Stability Plateau (30..90), Multi-SMA Ensemble & BTC Alpha/Beta Attribution...")
+        plateau_df = run_sma_plateau_and_btc_attribution(
+            panel, start_date=start_date, end_date=end_date, archived_only=archived_only
+        )
+        print(plateau_df.to_string(index=False))
+
+    if skip_walkforward or cta_only or sma_plateau_only:
         wf_res: Dict[str, object] = {"skipped": True, "oos_stats": {}, "oos_benchmark_stats": {}, "dsr": {}}
-        print("\n[5/5] Walk-Forward skipped.")
+        print("\n[6/6] Walk-Forward skipped.")
     else:
-        print("\n[5/5] Running Strict Chronological Walk-Forward Parameter Selection (12-config CTA Grid, Blind OOS)...")
+        print("\n[6/6] Running Strict Chronological Walk-Forward Parameter Selection (12-config CTA Grid, Blind OOS)...")
         wf_res = run_strict_walk_forward(
             panel, start_date=start_date, end_date=end_date, archived_only=archived_only
         )
@@ -1168,6 +1376,8 @@ def run_full_walkforward_suite(
         futures_df.to_csv(os.path.join(output_dir, "futures_ablation.csv"), index=False)
     if not cta_df.empty:
         cta_df.to_csv(os.path.join(output_dir, "multi_horizon_cta.csv"), index=False)
+    if not plateau_df.empty:
+        plateau_df.to_csv(os.path.join(output_dir, "sma_plateau_btc_attribution.csv"), index=False)
     if isinstance(wf_res.get("folds_df"), pd.DataFrame) and not wf_res["folds_df"].empty:
         wf_res["folds_df"].to_csv(os.path.join(output_dir, "walkforward_folds.csv"), index=False)
     if isinstance(wf_res.get("oos_equity_df"), pd.DataFrame) and not wf_res["oos_equity_df"].empty:
@@ -1196,13 +1406,14 @@ def run_full_walkforward_suite(
         "tools_df": tools_df,
         "futures_df": futures_df,
         "cta_df": cta_df,
+        "plateau_df": plateau_df,
         "walkforward": wf_res,
         "output_dir": output_dir,
     }
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Horizon Extension, Tool Selection, Multi-Horizon CTA & Strict Walk-Forward Suite")
+    parser = argparse.ArgumentParser(description="Horizon Extension, Tool Selection, Multi-Horizon CTA, SMA Plateau & Strict Walk-Forward Suite")
     parser.add_argument("--data-dir", default=None, help="Optional path to daily data/crypto directory")
     parser.add_argument("--hourly-dir", default=None, help="Optional path to data/crypto_1h/ALT_USDT")
     parser.add_argument("--futures-dir", default=None, help="Optional path to data/crypto_futures")
@@ -1210,7 +1421,8 @@ def main():
     parser.add_argument("--end-date", default=None)
     parser.add_argument("--archived-only", action="store_true")
     parser.add_argument("--skip-walkforward", action="store_true", help="Run all ablations without Walk-Forward")
-    parser.add_argument("--cta-only", action="store_true", help="Run ONLY the Multi-Horizon CTA M0..M10 study (fast ~45s)")
+    parser.add_argument("--cta-only", action="store_true", help="Run ONLY the Multi-Horizon CTA M0..M12 study (fast ~45s)")
+    parser.add_argument("--sma-plateau", action="store_true", help="Run ONLY the SMA Stability Plateau (30..90) + BTC Alpha/Beta Attribution (fast ~45s)")
     parser.add_argument("--output-dir", default=None)
     args = parser.parse_args()
 
@@ -1224,6 +1436,7 @@ def main():
         output_dir=args.output_dir,
         skip_walkforward=args.skip_walkforward,
         cta_only=args.cta_only,
+        sma_plateau_only=args.sma_plateau,
     )
 
 

@@ -1281,6 +1281,17 @@ class TestHourlyStopsFundingAndWalkForward(unittest.TestCase):
         self.assertIn("delta_sharpe", cta_df.columns)
         self.assertIn("ret_2024", cta_df.columns)
 
+        # 4) SMA Plateau & BTC Alpha/Beta Attribution study returns BTC benchmark + SMA rows + Ensembles
+        plat_df = rwf.run_sma_plateau_and_btc_attribution(
+            panel, start_date="2023-11-01", sma_values=(40, 60, 75)
+        )
+        # 1 BTC B&H + (3 SMAs + 1 Ensemble) * 2 rank modes = 9 rows
+        self.assertEqual(len(plat_df), 9)
+        self.assertIn("beta_btc", plat_df.columns)
+        self.assertIn("alpha_ann_pct", plat_df.columns)
+        self.assertIn("down_cap_pct", plat_df.columns)
+        self.assertAlmostEqual(float(plat_df.iloc[0]["beta_btc"]), 1.0, places=3)
+
 
 if __name__ == "__main__":
     unittest.main()
