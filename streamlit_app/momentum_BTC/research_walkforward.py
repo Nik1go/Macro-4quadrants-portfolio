@@ -485,34 +485,169 @@ def run_tool_selection_study(
     return pd.DataFrame(rows), curves
 
 
-def _candidate_grid() -> List[Dict[str, object]]:
+def run_futures_derivatives_ablation(
+    panel: es.MarketPanel,
+    start_date: str,
+    end_date: Optional[str] = None,
+    archived_only: bool = False,
+) -> pd.DataFrame:
+    """
+    Isolated ceteris paribus ablation of Futures Derivatives hypotheses on top of our
+    validated `L+S 3-State + Cat4 + ALT/BTC Invalidation + 6 alts + VolTarget 50%` baseline:
+    - Crowded-Long Funding Filter (+30% / +20% annualized cap)
+    - Retail Contrarian / FOMO Filter (global account L/S z-score)
+    - Follow Whales (top-trader position L/S z-score)
+    - Whale vs Retail Divergence (log(Whale/Retail) z-score)
+    - Open Interest Crowding / Liquidation Avoidance (high OI z + directional funding)
+    - Open Interest Expansion Confirmation (7d OI change > 0)
+    - BTC Market-Wide Leverage Overheating Gate (BTC OI z + BTC funding)
+    - Clean combinations of the above.
+    """
+    has_1h = panel.hourly_data_dir is not None and os.path.isdir(panel.hourly_data_dir)
+    has_funding = panel.funding_daily is not None and not panel.funding_daily.empty
+    has_oi = panel.oi_usd_daily is not None and not panel.oi_usd_daily.empty
+    has_whales = panel.whale_pos_ls_daily is not None and not panel.whale_pos_ls_daily.empty
+    has_retails = panel.retail_acc_ls_daily is not None and not panel.retail_acc_ls_daily.empty
+
+    f0 = es.StrategyConfig(
+        start_date=start_date,
+        end_date=end_date,
+        archived_only=archived_only,
+        allow_long=True,
+        allow_short=True,
+        basket_size=6,
+        use_skew_filter=False,
+        use_vol_filter=False,
+        use_btc_move_filter=False,
+        use_btc_trend_filter=True,
+        use_alt_btc_filter=True,
+        use_confirm_days=True,
+        use_alt_ranking=True,
+        entry_mode="regime_3state",
+        exit_mode="catastrophe_plus_regime",
+        sma_period=60,
+        alt_rank_window=14,
+        use_atr_stop=True,
+        use_hourly_stops=has_1h,
+        catastrophe_atr_mult=4.0,
+        use_basket_stop=False,
+        use_vol_targeting=True,
+        target_ann_vol=0.50,
+        use_funding_pnl=has_funding,
+        use_funding_filter=has_funding,
+        min_short_funding_3d_ann=-0.20,
+        use_long_funding_filter=False,
+    )
+
+    variants: List[Tuple[str, es.StrategyConfig]] = [
+        ("F0_Base_LS_Cat4_NoDerivFilter", f0),
+        ("F1_CrowdedLongFunding_30pct", replace(f0, use_long_funding_filter=True, max_long_funding_3d_ann=0.30)),
+        ("F2_CrowdedLongFunding_20pct", replace(f0, use_long_funding_filter=True, max_long_funding_3d_ann=0.20)),
+        ("F3_RetailContrarian_FOMO_z1", replace(f0, use_retail_contrarian_filter=True, retail_crowding_z=1.0)),
+        ("F4_WhaleFollow_z0", replace(f0, use_whale_follow_filter=True, whale_follow_z=0.0)),
+        ("F5_WhaleVsRetail_Div_z0", replace(f0, use_whale_retail_div_filter=True, whale_retail_div_z=0.0)),
+        ("F6_OICrowding_LiqAvoid_z1.5", replace(f0, use_oi_crowding_filter=True, oi_crowding_z=1.5)),
+        ("F7_OIExpansion_Confirm", replace(f0, use_oi_expansion_filter=True, min_oi_chg_7d=0.0)),
+        ("F8_BTC_Leverage_Gate", replace(f0, use_btc_leverage_gate=True, btc_oi_crowding_z=1.25, btc_max_long_funding_3d_ann=0.25)),
+        (
+            "F9_Combo_LongFund30_WhaleDiv_OICrowd",
+            replace(
+                f0,
+                use_long_funding_filter=True,
+                max_long_funding_3d_ann=0.30,
+                use_whale_retail_div_filter=True,
+                whale_retail_div_z=0.0,
+                use_oi_crowding_filter=True,
+                oi_crowding_z=1.5,
+            ),
+        ),
+        (
+            "F10_Combo_LongFund30_RetailFOMO_BTCGate",
+            replace(
+                f0,
+                use_long_funding_filter=True,
+                max_long_funding_3d_ann=0.30,
+                use_retail_contrarian_filter=True,
+                retail_crowding_z=1.0,
+                use_btc_leverage_gate=True,
+            ),
+        ),
+    ]
+
+    rows = []
+    base_ret = 0.0
+    base_sr = 0.0
+    for idx, (label, cfg) in enumerate(variants):
+        res = es.run_event_and_portfolio_study(panel, cfg, compute_ci=False)
+        ps = res["portfolio_stats"]
+        row = _extract_row(
+            label,
+            res,
+            extra={
+                "n_long": int(ps.get("n_long_trades", 0)),
+                "n_short": int(ps.get("n_short_trades", 0)),
+                "has_oi": has_oi,
+                "has_whales": has_whales,
+                "has_retails": has_retails,
+            },
+        )
+        if idx == 0:
+            base_ret = float(row["total_return_pct"])
+            base_sr = float(row["sharpe"])
+        row["delta_ret_pct"] = round(float(row["total_return_pct"]) - base_ret, 2)
+        row["delta_sharpe"] = round(float(row["sharpe"]) - base_sr, 2)
+        rows.append(row)
+
+    return pd.DataFrame(rows)
+
+
+def _candidate_grid(has_deriv_data: bool = False) -> List[Dict[str, object]]:
     """
     Focused, economically grounded trend-following & structural-exit grid for Walk-Forward (36 configs).
-    Drops refuted Impulse/Donchian traps; searches over 3-State Long/Short vs Short-only regimes,
-    structural invalidation exits (no tight 2xATR wick-hunting), basket diversification & Vol Target 50%.
+    When Futures Funding/Sentiment data is available, searches over `deriv_mode`
+    (`none`, `long_funding_30`, `funding_whale_oi`) at fixed `basket_size=6` (which dominated 11/11 folds)
+    while preserving the exact 36-trial DSR budget.
     """
     grid = []
-    for allow_long in (False, True):
-        for exit_mode in ("catastrophe_plus_regime", "daily_swing_invalidation", "pure_regime_cat4"):
-            for sma_period in (40, 60, 80):
-                for basket_size in (6, 10):
-                    grid.append(
-                        {
-                            "entry_mode": "regime_3state",
-                            "allow_long": allow_long,
-                            "exit_mode": exit_mode,
-                            "sma_period": sma_period,
-                            "alt_rank_window": 14,
-                            "basket_size": basket_size,
-                        }
-                    )
+    if has_deriv_data:
+        for allow_long in (False, True):
+            for exit_mode in ("catastrophe_plus_regime", "daily_swing_invalidation"):
+                for sma_period in (40, 60, 80):
+                    for deriv_mode in ("none", "long_funding_30", "funding_whale_oi"):
+                        grid.append(
+                            {
+                                "entry_mode": "regime_3state",
+                                "allow_long": allow_long,
+                                "exit_mode": exit_mode,
+                                "sma_period": sma_period,
+                                "alt_rank_window": 14,
+                                "basket_size": 6,
+                                "deriv_mode": deriv_mode,
+                            }
+                        )
+    else:
+        for allow_long in (False, True):
+            for exit_mode in ("catastrophe_plus_regime", "daily_swing_invalidation", "pure_regime_cat4"):
+                for sma_period in (40, 60, 80):
+                    for basket_size in (6, 10):
+                        grid.append(
+                            {
+                                "entry_mode": "regime_3state",
+                                "allow_long": allow_long,
+                                "exit_mode": exit_mode,
+                                "sma_period": sma_period,
+                                "alt_rank_window": 14,
+                                "basket_size": basket_size,
+                                "deriv_mode": "none",
+                            }
+                        )
     return grid
 
 
 def _param_distance(a: dict, b: dict) -> int:
     """Count how many discrete parameter dimensions differ between two candidate configs."""
-    keys = ("allow_long", "exit_mode", "sma_period", "basket_size")
-    return sum(1 for k in keys if a[k] != b[k])
+    keys = ("allow_long", "exit_mode", "sma_period", "basket_size", "deriv_mode")
+    return sum(1 for k in keys if a.get(k) != b.get(k))
 
 
 def _select_robust_config(train_records: List[dict], min_trades: int = 4) -> dict:
@@ -570,6 +705,12 @@ def run_strict_walk_forward(
     """
     has_1h = panel.hourly_data_dir is not None and os.path.isdir(panel.hourly_data_dir)
     has_funding = panel.funding_daily is not None and not panel.funding_daily.empty
+    has_sentiment = (
+        (panel.oi_usd_daily is not None and not panel.oi_usd_daily.empty)
+        or (panel.whale_pos_ls_daily is not None and not panel.whale_pos_ls_daily.empty)
+        or (panel.retail_acc_ls_daily is not None and not panel.retail_acc_ls_daily.empty)
+    )
+    has_deriv_data = has_funding or has_sentiment
 
     start_ts = pd.Timestamp(start_date)
     end_ts = pd.Timestamp(end_date) if end_date is not None else panel.dates[-1]
@@ -589,7 +730,7 @@ def run_strict_walk_forward(
                 "dsr": {},
             }
 
-    grid = _candidate_grid()
+    grid = _candidate_grid(has_deriv_data=has_deriv_data)
     base_template = es.StrategyConfig(
         start_date=start_date,
         archived_only=archived_only,
@@ -617,6 +758,22 @@ def run_strict_walk_forward(
 
     def _build_cfg(params: dict, s_dt: str, e_dt: str) -> es.StrategyConfig:
         em = params["exit_mode"]
+        dm = params.get("deriv_mode", "none")
+        deriv_kwargs = {}
+        if dm == "long_funding_30":
+            deriv_kwargs = {
+                "use_long_funding_filter": True,
+                "max_long_funding_3d_ann": 0.30,
+            }
+        elif dm == "funding_whale_oi":
+            deriv_kwargs = {
+                "use_long_funding_filter": True,
+                "max_long_funding_3d_ann": 0.30,
+                "use_whale_retail_div_filter": True,
+                "whale_retail_div_z": 0.0,
+                "use_oi_crowding_filter": True,
+                "oi_crowding_z": 1.5,
+            }
         if em == "pure_regime_cat4":
             return replace(
                 base_template,
@@ -630,6 +787,7 @@ def run_strict_walk_forward(
                 sma_period=params["sma_period"],
                 alt_rank_window=params["alt_rank_window"],
                 basket_size=params["basket_size"],
+                **deriv_kwargs,
             )
         return replace(
             base_template,
@@ -642,6 +800,7 @@ def run_strict_walk_forward(
             sma_period=params["sma_period"],
             alt_rank_window=params["alt_rank_window"],
             basket_size=params["basket_size"],
+            **deriv_kwargs,
         )
 
     fold_summaries: List[dict] = []
@@ -706,6 +865,7 @@ def run_strict_walk_forward(
                 "chosen_exit": p["exit_mode"],
                 "chosen_sma": p["sma_period"],
                 "chosen_basket": p["basket_size"],
+                "chosen_deriv": p.get("deriv_mode", "none"),
                 "train_sharpe": round(chosen["train_sharpe"], 2),
                 "train_robust_score": chosen["robust_train_score"],
                 "train_return_pct": round(chosen["train_return_pct"], 2),
@@ -718,9 +878,10 @@ def run_strict_walk_forward(
             }
         )
         sides_lbl = "L+S" if p["allow_long"] else "S-Only"
+        deriv_lbl = p.get("deriv_mode", "none")
         print(
             f"  WF Fold {fold_num} [{test_start}..{test_end}] | "
-            f"Selected: {sides_lbl:<6s} {p['exit_mode']:<24s} SMA={p['sma_period']:<2d} K={p['basket_size']:<2d} | "
+            f"Selected: {sides_lbl:<6s} {p['exit_mode']:<24s} SMA={p['sma_period']:<2d} K={p['basket_size']:<2d} D={deriv_lbl:<16s} | "
             f"Train SR={chosen['train_sharpe']:+.2f} -> OOS Ret={ps_oos['tot_ret_pct']:+.2f}% "
             f"(SR={ps_oos['sharpe']:+.2f}, DD={ps_oos['max_dd_pct']:.1f}%, N={ps_oos['n_trades']})"
         )
@@ -826,8 +987,9 @@ def run_full_walkforward_suite(
     end_date: Optional[str] = None,
     archived_only: bool = False,
     output_dir: Optional[str] = None,
+    skip_walkforward: bool = False,
 ) -> Dict[str, object]:
-    """Run all three studies (Horizons, Tool Selection, Strict Walk-Forward) and save outputs."""
+    """Run all studies (Horizons, Tool Selection, Futures Derivatives Ablation, Strict Walk-Forward) and save outputs."""
     if data_dir is not None and os.path.exists(os.path.join(data_dir, "prices_usdt_daily.csv")):
         panel = load_panel_from_export_dir(data_dir)
     else:
@@ -837,14 +999,22 @@ def run_full_walkforward_suite(
     if futures_dir is not None and os.path.isdir(futures_dir):
         f_dir = os.path.join(futures_dir, "funding") if os.path.isdir(os.path.join(futures_dir, "funding")) else futures_dir
         panel.funding_daily = es._load_daily_funding_matrix(f_dir, panel.dates, list(panel.usdt_close.columns))
+        s_dir = os.path.join(futures_dir, "sentiment")
+        if os.path.isdir(s_dir):
+            oi_df, wh_df, rt_df = es._load_daily_sentiment_matrices(s_dir, panel.dates, list(panel.usdt_close.columns))
+            panel.oi_usd_daily = oi_df
+            panel.whale_pos_ls_daily = wh_df
+            panel.retail_acc_ls_daily = rt_df
 
     has_1h = panel.hourly_data_dir is not None and os.path.isdir(panel.hourly_data_dir)
     has_funding = panel.funding_daily is not None and not panel.funding_daily.empty
+    n_sent_syms = len(panel.oi_usd_daily.columns) if (panel.oi_usd_daily is not None and not panel.oi_usd_daily.empty) else 0
 
     print("=" * 72)
     print(
         f"RESEARCH SUITE | start={start_date} | archived_only={archived_only} | "
-        f"symbols={len(panel.usdt_close.columns)} | 1H_stops={has_1h} | funding={has_funding}"
+        f"symbols={len(panel.usdt_close.columns)} | 1H_stops={has_1h} | "
+        f"funding={has_funding} | sentiment_syms={n_sent_syms}"
     )
     print("=" * 72)
 
@@ -860,22 +1030,32 @@ def run_full_walkforward_suite(
         use_funding_pnl=has_funding,
     )
 
-    print("\n[1/3] Running Altcoin Ranking Horizon Sweep (3d / 7d / 14d / 21d / 30d)...")
+    print("\n[1/4] Running Altcoin Ranking Horizon Sweep (3d / 7d / 14d / 21d / 30d)...")
     horizon_df = run_horizon_sweep(panel, base_cfg)
     print(horizon_df.to_string(index=False))
 
-    print("\n[2/3] Running Isolated Tool Selection Study (vs Passive Short-Basket Benchmark)...")
+    print("\n[2/4] Running Isolated Tool Selection Study (vs Passive Benchmarks)...")
     tools_df, _ = run_tool_selection_study(
         panel, start_date=start_date, end_date=end_date, archived_only=archived_only
     )
     print(tools_df.to_string(index=False))
 
-    print("\n[3/3] Running Strict Chronological Walk-Forward Parameter Selection (Blind OOS)...")
-    wf_res = run_strict_walk_forward(
+    print("\n[3/4] Running Futures Derivatives Ablation (Crowded-Long Funding, Whales, Retails, OI)...")
+    futures_df = run_futures_derivatives_ablation(
         panel, start_date=start_date, end_date=end_date, archived_only=archived_only
     )
-    print("\nWalk-Forward Stitched Blind OOS Summary:")
-    print(json.dumps({"oos_stats": wf_res.get("oos_stats"), "benchmark_same_oos": wf_res.get("oos_benchmark_stats"), "dsr": wf_res.get("dsr")}, indent=2))
+    print(futures_df.to_string(index=False))
+
+    if skip_walkforward:
+        wf_res: Dict[str, object] = {"skipped": True, "oos_stats": {}, "oos_benchmark_stats": {}, "dsr": {}}
+        print("\n[4/4] Walk-Forward skipped (--skip-walkforward).")
+    else:
+        print("\n[4/4] Running Strict Chronological Walk-Forward Parameter Selection (Blind OOS)...")
+        wf_res = run_strict_walk_forward(
+            panel, start_date=start_date, end_date=end_date, archived_only=archived_only
+        )
+        print("\nWalk-Forward Stitched Blind OOS Summary:")
+        print(json.dumps({"oos_stats": wf_res.get("oos_stats"), "benchmark_same_oos": wf_res.get("oos_benchmark_stats"), "dsr": wf_res.get("dsr")}, indent=2))
 
     # Persist artifacts
     if output_dir is None:
@@ -886,6 +1066,7 @@ def run_full_walkforward_suite(
 
     horizon_df.to_csv(os.path.join(output_dir, "horizon_sweep.csv"), index=False)
     tools_df.to_csv(os.path.join(output_dir, "tool_selection.csv"), index=False)
+    futures_df.to_csv(os.path.join(output_dir, "futures_ablation.csv"), index=False)
     if isinstance(wf_res.get("folds_df"), pd.DataFrame) and not wf_res["folds_df"].empty:
         wf_res["folds_df"].to_csv(os.path.join(output_dir, "walkforward_folds.csv"), index=False)
     if isinstance(wf_res.get("oos_equity_df"), pd.DataFrame) and not wf_res["oos_equity_df"].empty:
@@ -899,6 +1080,7 @@ def run_full_walkforward_suite(
         "archived_only": archived_only,
         "has_1h_stops": has_1h,
         "has_funding_data": has_funding,
+        "n_sentiment_symbols": int(n_sent_syms),
         "n_symbols": int(len(panel.usdt_close.columns)),
         "oos_stats": wf_res.get("oos_stats", {}),
         "oos_benchmark_stats": wf_res.get("oos_benchmark_stats", {}),
@@ -911,6 +1093,7 @@ def run_full_walkforward_suite(
     return {
         "horizon_df": horizon_df,
         "tools_df": tools_df,
+        "futures_df": futures_df,
         "walkforward": wf_res,
         "output_dir": output_dir,
     }
@@ -924,6 +1107,7 @@ def main():
     parser.add_argument("--start-date", default="2023-01-01")
     parser.add_argument("--end-date", default=None)
     parser.add_argument("--archived-only", action="store_true")
+    parser.add_argument("--skip-walkforward", action="store_true", help="Run only Horizons, Tool Selection & Futures Ablation (fast ~2 min)")
     parser.add_argument("--output-dir", default=None)
     args = parser.parse_args()
 
@@ -935,6 +1119,7 @@ def main():
         end_date=args.end_date,
         archived_only=args.archived_only,
         output_dir=args.output_dir,
+        skip_walkforward=args.skip_walkforward,
     )
 
 

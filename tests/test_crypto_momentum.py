@@ -1000,6 +1000,162 @@ class TestHourlyStopsFundingAndWalkForward(unittest.TestCase):
         self.assertIn("short", set(tdf["side"]))
         self.assertGreater(res["portfolio_stats"]["tot_ret_pct"], 0.0)
 
+    def test_futures_derivatives_filters_funding_whales_retails_oi(self):
+        from dataclasses import replace
+        import event_study as es
+        import research_walkforward as rwf
+
+        # 120-day clean bull trend so Long entries trigger repeatedly on AAAUSDT & BBBUSDT
+        dates = pd.date_range("2024-01-01", periods=120, freq="D")
+        btc_c = np.linspace(40000.0, 75000.0, 120)
+        alt_a = np.linspace(100.0, 300.0, 120)  # stronger momentum -> picked first unless filtered
+        alt_b = np.linspace(50.0, 125.0, 120)
+
+        usdt_close = pd.DataFrame({"BTCUSDT": btc_c, "AAAUSDT": alt_a, "BBBUSDT": alt_b}, index=dates)
+        usdt_open = usdt_close.shift(1).bfill()
+        usdt_high = np.maximum(usdt_open, usdt_close) * 1.004
+        usdt_low = np.minimum(usdt_open, usdt_close) * 0.996
+        usdt_qvol = pd.DataFrame({"BTCUSDT": 1e9, "AAAUSDT": 8e7, "BBBUSDT": 6e7}, index=dates)
+        fresh_u = pd.DataFrame(True, index=dates, columns=usdt_close.columns)
+        alt_btc = pd.DataFrame({"AAABTC": alt_a / btc_c, "BBBBTC": alt_b / btc_c}, index=dates)
+        fresh_b = pd.DataFrame(True, index=dates, columns=alt_btc.columns)
+
+        # AAAUSDT: extreme positive funding (+0.15%/d = +54.75% ann), retail FOMO spike, whales dumping, OI crowding
+        # BBBUSDT: healthy funding (+0.02%/d = +7.3% ann), retails cautious, whales accumulating, OI expanding steadily
+        funding_daily = pd.DataFrame(
+            {"BTCUSDT": 0.0002, "AAAUSDT": 0.0015, "BBBUSDT": 0.0002},
+            index=dates,
+        )
+
+        # Build sentiment curves with a sustained exponential drift after day 55 so 20d log-z stays cleanly > +1.2 (or < -1.2)
+        rng = np.random.default_rng(42)
+        base_noise = rng.normal(0.0, 0.005, size=120)
+        retail_a = np.concatenate([1.0 + base_noise[:55], np.geomspace(1.2, 18.0, 65)])
+        retail_b = np.concatenate([1.5 + base_noise[:55], np.geomspace(1.4, 0.25, 65)])
+        whale_a = np.concatenate([1.5 + base_noise[:55], np.geomspace(1.4, 0.25, 65)])
+        whale_b = np.concatenate([1.0 + base_noise[:55], np.geomspace(1.2, 18.0, 65)])
+        oi_a = np.concatenate([1e8 * (1.0 + base_noise[:55]), np.geomspace(1.2e8, 2e9, 65)])
+        oi_b = np.concatenate([1e8 * (1.0 + base_noise[:55]), np.geomspace(1.05e8, 1.5e8, 65)])
+        oi_btc = np.concatenate([1e10 * (1.0 + base_noise[:55]), np.geomspace(1.2e10, 2e11, 65)])
+
+        # Also test Parquet loader `_load_daily_sentiment_matrices`
+        with tempfile.TemporaryDirectory() as tmp:
+            s_dir = os.path.join(tmp, "sentiment")
+            os.makedirs(s_dir, exist_ok=True)
+            for sym, oi_arr, wh_arr, rt_arr in [
+                ("BTCUSDT", oi_btc, np.full(120, 1.2), np.full(120, 1.2)),
+                ("AAAUSDT", oi_a, whale_a, retail_a),
+                ("BBBUSDT", oi_b, whale_b, retail_b),
+            ]:
+                pd.DataFrame({
+                    "timestamp": dates + pd.Timedelta(hours=23),
+                    "open_interest": oi_arr / 100.0,
+                    "open_interest_usd": oi_arr,
+                    "top_trader_account_ls_ratio": wh_arr,
+                    "top_trader_position_ls_ratio": wh_arr,
+                    "global_account_ls_ratio": rt_arr,
+                }).to_parquet(os.path.join(s_dir, f"{sym}.parquet"), index=False)
+
+            oi_df, wh_df, rt_df = es._load_daily_sentiment_matrices(s_dir, dates, ["BTCUSDT", "AAAUSDT", "BBBUSDT"])
+            self.assertIsNotNone(oi_df)
+            self.assertIn("AAAUSDT", oi_df.columns)
+            self.assertIn("BBBUSDT", wh_df.columns)
+            self.assertIn("AAAUSDT", rt_df.columns)
+
+        panel = es.MarketPanel(
+            dates=dates,
+            usdt_open=usdt_open,
+            usdt_high=usdt_high,
+            usdt_low=usdt_low,
+            usdt_close=usdt_close,
+            usdt_quote_vol=usdt_qvol,
+            fresh_usdt=fresh_u,
+            alt_btc_close=alt_btc,
+            fresh_btc=fresh_b,
+            daily_universe={},
+            funding_daily=funding_daily,
+            oi_usd_daily=oi_df,
+            whale_pos_ls_daily=wh_df,
+            retail_acc_ls_daily=rt_df,
+        )
+
+        base_cfg = es.StrategyConfig(
+            start_date="2024-03-01",
+            allow_long=True,
+            allow_short=False,
+            entry_mode="regime_3state",
+            exit_mode="catastrophe_plus_regime",
+            sma_period=20,
+            roll_lookback=30,
+            skew_window=30,
+            sentiment_z_window=20,
+            use_vol_filter=False,
+            use_basket_stop=False,
+            use_hourly_stops=False,
+            basket_size=2,
+        )
+
+        # 1) Crowded-Long Funding filter blocks AAAUSDT (+54.75% ann > +30%), allows BBBUSDT
+        res_lf = es.run_event_and_portfolio_study(
+            panel, replace(base_cfg, use_long_funding_filter=True, max_long_funding_3d_ann=0.30), compute_ci=False
+        )
+        self.assertGreater(len(res_lf["trades_df"]), 0)
+        self.assertNotIn("AAAUSDT", set(res_lf["trades_df"]["symbol"]))
+        self.assertIn("BBBUSDT", set(res_lf["trades_df"]["symbol"]))
+
+        # 2) Retail Contrarian FOMO filter blocks AAAUSDT (retail euphoric z > 1.0), allows BBBUSDT
+        res_rc = es.run_event_and_portfolio_study(
+            panel, replace(base_cfg, use_retail_contrarian_filter=True, retail_crowding_z=1.0), compute_ci=False
+        )
+        self.assertGreater(len(res_rc["trades_df"]), 0)
+        self.assertNotIn("AAAUSDT", set(res_rc["trades_df"]["symbol"]))
+
+        # 3) Whale Follow & Whale-vs-Retail Divergence block AAAUSDT (whales dumping), allow BBBUSDT
+        res_wf = es.run_event_and_portfolio_study(
+            panel, replace(base_cfg, use_whale_follow_filter=True, whale_follow_z=0.0), compute_ci=False
+        )
+        self.assertNotIn("AAAUSDT", set(res_wf["trades_df"]["symbol"]))
+        res_div = es.run_event_and_portfolio_study(
+            panel, replace(base_cfg, use_whale_retail_div_filter=True, whale_retail_div_z=0.0), compute_ci=False
+        )
+        self.assertNotIn("AAAUSDT", set(res_div["trades_df"]["symbol"]))
+
+        # 4) OI Crowding Liquidation Avoidance blocks AAAUSDT (high OI z + high funding), allows BBBUSDT
+        res_oic = es.run_event_and_portfolio_study(
+            panel, replace(base_cfg, use_oi_crowding_filter=True, oi_crowding_z=1.0), compute_ci=False
+        )
+        self.assertNotIn("AAAUSDT", set(res_oic["trades_df"]["symbol"]))
+
+        # 5) BTC Market-Wide Leverage Gate pauses ALL alt Longs when BTC OI z > 1.0 & BTC funding > +25% ann
+        panel_btc_hot = es.MarketPanel(
+            dates=dates,
+            usdt_open=usdt_open,
+            usdt_high=usdt_high,
+            usdt_low=usdt_low,
+            usdt_close=usdt_close,
+            usdt_quote_vol=usdt_qvol,
+            fresh_usdt=fresh_u,
+            alt_btc_close=alt_btc,
+            fresh_btc=fresh_b,
+            daily_universe={},
+            funding_daily=pd.DataFrame({"BTCUSDT": 0.0012, "AAAUSDT": 0.0002, "BBBUSDT": 0.0002}, index=dates),
+            oi_usd_daily=oi_df,
+            whale_pos_ls_daily=wh_df,
+            retail_acc_ls_daily=rt_df,
+        )
+        res_gate = es.run_event_and_portfolio_study(
+            panel_btc_hot,
+            replace(base_cfg, use_btc_leverage_gate=True, btc_oi_crowding_z=1.0, btc_max_long_funding_3d_ann=0.25),
+            compute_ci=False,
+        )
+        self.assertEqual(len(res_gate["trades_df"]), 0)
+
+        # 6) Futures Derivatives Ablation table produces all 11 isolated & combo rows
+        ab_df = rwf.run_futures_derivatives_ablation(panel, start_date="2024-03-01")
+        self.assertEqual(len(ab_df), 11)
+        self.assertIn("delta_ret_pct", ab_df.columns)
+        self.assertIn("delta_sharpe", ab_df.columns)
+
 
 if __name__ == "__main__":
     unittest.main()

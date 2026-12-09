@@ -85,13 +85,31 @@ class StrategyConfig:
     use_btc_trend_exit: bool = True
     btc_exit_confirm_days: int = 2
 
-    # Position sizing & Funding Rate integration
+    # Position sizing & Funding Rate / Futures Derivatives integration
     use_vol_targeting: bool = False
     target_ann_vol: float = 0.50  # 50% annualized target vol (crypto-realistic, capped at 1x)
     vol_target_window: int = 20
     use_funding_pnl: bool = True
     use_funding_filter: bool = False
     min_short_funding_3d_ann: float = -0.20  # Skip Short if 3d annualized funding < -20% (crowded short / bleed)
+    use_long_funding_filter: bool = False
+    max_long_funding_3d_ann: float = 0.30  # Skip Long if 3d annualized funding > +30% (crowded long / negative carry)
+
+    # Futures Sentiment & Open Interest filters (strictly causal daily EOD closed values; neutral pass when missing)
+    sentiment_z_window: int = 30
+    use_retail_contrarian_filter: bool = False
+    retail_crowding_z: float = 1.0  # Skip Long if retail L/S z > +1.0 (FOMO); skip Short if z < -1.0 (panic short)
+    use_whale_follow_filter: bool = False
+    whale_follow_z: float = 0.0  # Require Whale position L/S z >= +z for Long, <= -z for Short
+    use_whale_retail_div_filter: bool = False
+    whale_retail_div_z: float = 0.0  # Require log(Whale/Retail) z >= +z for Long, <= -z for Short
+    use_oi_crowding_filter: bool = False
+    oi_crowding_z: float = 1.5  # Skip Long if OI z > 1.5 & funding > +10% ann (liquidation risk); symmetric for Short
+    use_oi_expansion_filter: bool = False
+    min_oi_chg_7d: float = 0.0  # Require 7d OI USD change > threshold (fresh leverage confirming trend)
+    use_btc_leverage_gate: bool = False
+    btc_oi_crowding_z: float = 1.25  # Pause new alt Longs if BTC OI z > 1.25 & BTC funding > +25% ann
+    btc_max_long_funding_3d_ann: float = 0.25
 
     # Costs & 00:05 UTC execution price convention
     fees_bps: float = 6.0
@@ -115,7 +133,7 @@ class StrategyConfig:
             self.effective_btc_confirm(), self.effective_alt_btc_confirm(), int(self.btc_exit_confirm_days)
         )
         w_roll = int(self.btc_ret_window) + max(int(self.roll_lookback), int(self.skew_window))
-        w_vol = max(30, int(self.vol_window), int(self.vol_target_window))
+        w_vol = max(30, int(self.vol_window), int(self.vol_target_window), int(self.sentiment_z_window))
         w_atr = int(self.atr_period) + 5
         return max(w_sma, w_roll, w_vol, w_atr, int(self.alt_rank_window) + 5) + 5
 
@@ -133,6 +151,9 @@ class MarketPanel:
     fresh_btc: pd.DataFrame
     daily_universe: Dict[str, dict]
     funding_daily: Optional[pd.DataFrame] = None
+    oi_usd_daily: Optional[pd.DataFrame] = None
+    whale_pos_ls_daily: Optional[pd.DataFrame] = None
+    retail_acc_ls_daily: Optional[pd.DataFrame] = None
     hourly_data_dir: Optional[str] = None
 
 
@@ -268,6 +289,11 @@ def load_market_panel(data_root: Optional[str] = None, symbols: Optional[List[st
     funding_dir = os.path.join(data_parent, "crypto_futures", "funding")
     funding_daily = _load_daily_funding_matrix(funding_dir, btc_index, list(usdt_close.columns))
 
+    sentiment_dir = os.path.join(data_parent, "crypto_futures", "sentiment")
+    oi_usd_daily, whale_pos_ls_daily, retail_acc_ls_daily = _load_daily_sentiment_matrices(
+        sentiment_dir, btc_index, list(usdt_close.columns)
+    )
+
     return MarketPanel(
         dates=btc_index,
         usdt_open=usdt_open,
@@ -280,6 +306,9 @@ def load_market_panel(data_root: Optional[str] = None, symbols: Optional[List[st
         fresh_btc=fresh_btc,
         daily_universe=daily_universe,
         funding_daily=funding_daily,
+        oi_usd_daily=oi_usd_daily,
+        whale_pos_ls_daily=whale_pos_ls_daily,
+        retail_acc_ls_daily=retail_acc_ls_daily,
         hourly_data_dir=hourly_usdt_dir,
     )
 
@@ -308,6 +337,63 @@ def _load_daily_funding_matrix(funding_dir: str, dates_index: pd.DatetimeIndex, 
     if not frames:
         return None
     return pd.DataFrame(frames).reindex(dates_index)
+
+
+def _load_daily_sentiment_matrices(
+    sentiment_dir: str,
+    dates_index: pd.DatetimeIndex,
+    symbols: List[str],
+) -> Tuple[Optional[pd.DataFrame], Optional[pd.DataFrame], Optional[pd.DataFrame]]:
+    """
+    Load 1H Binance Futures sentiment Parquets (`data/crypto_futures/sentiment/<SYMBOL>.parquet`)
+    aggregated to strictly causal daily end-of-day (last closed UTC bar of day `t`):
+    - `oi_usd_daily`: Open Interest in USD (total leverage / liquidation fuel)
+    - `whale_pos_ls_daily`: Top-Trader Position Long/Short ratio (Whales)
+    - `retail_acc_ls_daily`: Global Account Long/Short ratio (Retails)
+    """
+    if not sentiment_dir or not os.path.isdir(sentiment_dir):
+        return None, None, None
+
+    oi_frames, whale_frames, retail_frames = {}, {}, {}
+    for sym in symbols:
+        p = os.path.join(sentiment_dir, f"{sym}.parquet")
+        if not os.path.exists(p):
+            continue
+        try:
+            sdf = pd.read_parquet(p)
+            if sdf.empty or "timestamp" not in sdf.columns:
+                continue
+            ts = pd.to_datetime(sdf["timestamp"])
+            if getattr(ts.dt, "tz", None) is not None:
+                ts = ts.dt.tz_convert("UTC").dt.tz_localize(None)
+            sdf = sdf.copy()
+            sdf.index = ts
+            sdf = sdf.sort_index()
+
+            if "open_interest_usd" in sdf.columns:
+                oi_s = pd.to_numeric(sdf["open_interest_usd"], errors="coerce")
+                oi_s = oi_s.where(oi_s > 0).resample("D").last()
+                if oi_s.notna().any():
+                    oi_frames[sym] = oi_s
+
+            if "top_trader_position_ls_ratio" in sdf.columns:
+                wh_s = pd.to_numeric(sdf["top_trader_position_ls_ratio"], errors="coerce")
+                wh_s = wh_s.where(wh_s > 0).resample("D").last()
+                if wh_s.notna().any():
+                    whale_frames[sym] = wh_s
+
+            if "global_account_ls_ratio" in sdf.columns:
+                rt_s = pd.to_numeric(sdf["global_account_ls_ratio"], errors="coerce")
+                rt_s = rt_s.where(rt_s > 0).resample("D").last()
+                if rt_s.notna().any():
+                    retail_frames[sym] = rt_s
+        except Exception:
+            continue
+
+    oi_df = pd.DataFrame(oi_frames).reindex(dates_index) if oi_frames else None
+    wh_df = pd.DataFrame(whale_frames).reindex(dates_index) if whale_frames else None
+    rt_df = pd.DataFrame(retail_frames).reindex(dates_index) if retail_frames else None
+    return oi_df, wh_df, rt_df
 
 
 def _get_symbol_1h_bars_by_day(panel: MarketPanel, symbol: str, custom_hourly_root: Optional[str] = None) -> Optional[dict]:
@@ -705,6 +791,45 @@ def _precompute_indicators_for_config(panel: MarketPanel, cfg: StrategyConfig) -
     else:
         funding_3d_ann = pd.DataFrame(index=panel.dates)
 
+    # Optional Futures Sentiment & Open Interest causal rolling z-scores (log-transformed for ratio symmetry)
+    sent_w = max(10, int(cfg.sentiment_z_window))
+    sent_min = max(7, sent_w // 2)
+
+    def _rolling_log_z(df_in: Optional[pd.DataFrame]) -> pd.DataFrame:
+        if df_in is None or df_in.empty:
+            return pd.DataFrame(index=panel.dates)
+        log_df = np.log(df_in.where(df_in > 0))
+        mu = log_df.rolling(sent_w, min_periods=sent_min).mean()
+        sd = log_df.rolling(sent_w, min_periods=sent_min).std()
+        sd = sd.where(sd > 1e-9)
+        return (log_df - mu) / sd
+
+    oi_z = _rolling_log_z(panel.oi_usd_daily)
+    if panel.oi_usd_daily is not None and not panel.oi_usd_daily.empty:
+        oi_chg_7d = panel.oi_usd_daily.where(panel.oi_usd_daily > 0).pct_change(7, fill_method=None)
+    else:
+        oi_chg_7d = pd.DataFrame(index=panel.dates)
+
+    whale_ls_z = _rolling_log_z(panel.whale_pos_ls_daily)
+    retail_ls_z = _rolling_log_z(panel.retail_acc_ls_daily)
+
+    if (
+        panel.whale_pos_ls_daily is not None
+        and not panel.whale_pos_ls_daily.empty
+        and panel.retail_acc_ls_daily is not None
+        and not panel.retail_acc_ls_daily.empty
+    ):
+        common_wr = sorted(set(panel.whale_pos_ls_daily.columns) & set(panel.retail_acc_ls_daily.columns))
+        if common_wr:
+            wh_pos = panel.whale_pos_ls_daily[common_wr]
+            rt_pos = panel.retail_acc_ls_daily[common_wr]
+            ratio_wr = (wh_pos.where(wh_pos > 0) / rt_pos.where(rt_pos > 0)).where((wh_pos > 0) & (rt_pos > 0))
+            whale_retail_div_z = _rolling_log_z(ratio_wr)
+        else:
+            whale_retail_div_z = pd.DataFrame(index=panel.dates)
+    else:
+        whale_retail_div_z = pd.DataFrame(index=panel.dates)
+
     # ATR and Daily Swing High/Low (for structural daily-close invalidation) on USDT pairs
     prev_c = usdt_close_ff1[alt_cols].shift(1)
     h_df = panel.usdt_high[alt_cols]
@@ -745,6 +870,11 @@ def _precompute_indicators_for_config(panel: MarketPanel, cfg: StrategyConfig) -
         "daily_ret": daily_ret,
         "alt_ann_vol": alt_ann_vol,
         "funding_3d_ann": funding_3d_ann,
+        "oi_z": oi_z,
+        "oi_chg_7d": oi_chg_7d,
+        "whale_ls_z": whale_ls_z,
+        "retail_ls_z": retail_ls_z,
+        "whale_retail_div_z": whale_retail_div_z,
         "alt_atr": alt_atr,
         "alt_swing_high": alt_swing_high,
         "alt_swing_low": alt_swing_low,
@@ -1033,6 +1163,18 @@ def run_event_and_portfolio_study(
                     if not (vol_pass and skew_pass and move_pass and trend_pass):
                         continue
 
+                    # Optional BTC market-wide leverage overheating gate (pause alt Longs before BTC liquidation flushes)
+                    if cfg.use_btc_leverage_gate and candidate_side == "long":
+                        btc_oi_val = ind["oi_z"].at[sig_dt, "BTCUSDT"] if ("BTCUSDT" in ind["oi_z"].columns and sig_dt in ind["oi_z"].index) else np.nan
+                        btc_f_val = ind["funding_3d_ann"].at[sig_dt, "BTCUSDT"] if ("BTCUSDT" in ind["funding_3d_ann"].columns and sig_dt in ind["funding_3d_ann"].index) else np.nan
+                        if (
+                            pd.notna(btc_oi_val)
+                            and pd.notna(btc_f_val)
+                            and float(btc_oi_val) > float(cfg.btc_oi_crowding_z)
+                            and float(btc_f_val) > float(cfg.btc_max_long_funding_3d_ann)
+                        ):
+                            continue
+
                     eligible = []
                     for sym in active_univ:
                         if not bool(panel.fresh_usdt.at[sig_dt, sym]) or not bool(panel.fresh_usdt.at[exec_dt, sym]):
@@ -1045,12 +1187,62 @@ def run_event_and_portfolio_study(
                             else:
                                 if bsym not in ind["alt_btc_below"].columns or not bool(ind["alt_btc_below"].at[sig_dt, bsym]):
                                     continue
-                        # Anti-squeeze Funding Rate filter (skip Short if 3d annualized funding < min_short_funding_3d_ann)
-                        if cfg.use_funding_filter and candidate_side == "short" and not ind["funding_3d_ann"].empty:
-                            if sym in ind["funding_3d_ann"].columns and sig_dt in ind["funding_3d_ann"].index:
-                                f3_ann = ind["funding_3d_ann"].at[sig_dt, sym]
-                                if pd.notna(f3_ann) and float(f3_ann) < float(cfg.min_short_funding_3d_ann):
+
+                        # Funding Rate filters (Shorts: avoid crowded negative funding; Longs: avoid crowded positive funding bleed)
+                        f3_ann = (
+                            ind["funding_3d_ann"].at[sig_dt, sym]
+                            if (not ind["funding_3d_ann"].empty and sym in ind["funding_3d_ann"].columns and sig_dt in ind["funding_3d_ann"].index)
+                            else np.nan
+                        )
+                        if cfg.use_funding_filter and candidate_side == "short":
+                            if pd.notna(f3_ann) and float(f3_ann) < float(cfg.min_short_funding_3d_ann):
+                                continue
+                        if cfg.use_long_funding_filter and candidate_side == "long":
+                            if pd.notna(f3_ann) and float(f3_ann) > float(cfg.max_long_funding_3d_ann):
+                                continue
+
+                        # Hypothesis A: Retail Contrarian / FOMO filter
+                        if cfg.use_retail_contrarian_filter and not ind["retail_ls_z"].empty and sym in ind["retail_ls_z"].columns:
+                            rz = ind["retail_ls_z"].at[sig_dt, sym]
+                            if pd.notna(rz):
+                                if candidate_side == "long" and float(rz) > float(cfg.retail_crowding_z):
                                     continue
+                                if candidate_side == "short" and float(rz) < -float(cfg.retail_crowding_z):
+                                    continue
+
+                        # Hypothesis B: Follow Whales (Top-Trader position L/S ratio z-score)
+                        if cfg.use_whale_follow_filter and not ind["whale_ls_z"].empty and sym in ind["whale_ls_z"].columns:
+                            wz = ind["whale_ls_z"].at[sig_dt, sym]
+                            if pd.notna(wz):
+                                if candidate_side == "long" and float(wz) < float(cfg.whale_follow_z):
+                                    continue
+                                if candidate_side == "short" and float(wz) > -float(cfg.whale_follow_z):
+                                    continue
+
+                        # Hypothesis C: Whale vs Retail Divergence (Smart Money vs Crowd)
+                        if cfg.use_whale_retail_div_filter and not ind["whale_retail_div_z"].empty and sym in ind["whale_retail_div_z"].columns:
+                            dz = ind["whale_retail_div_z"].at[sig_dt, sym]
+                            if pd.notna(dz):
+                                if candidate_side == "long" and float(dz) < float(cfg.whale_retail_div_z):
+                                    continue
+                                if candidate_side == "short" and float(dz) > -float(cfg.whale_retail_div_z):
+                                    continue
+
+                        # Hypothesis D1: OI Crowding / Liquidation-Cascade Avoidance (High OI + directional funding crowding)
+                        if cfg.use_oi_crowding_filter and not ind["oi_z"].empty and sym in ind["oi_z"].columns:
+                            oz = ind["oi_z"].at[sig_dt, sym]
+                            if pd.notna(oz) and float(oz) > float(cfg.oi_crowding_z) and pd.notna(f3_ann):
+                                if candidate_side == "long" and float(f3_ann) > 0.10:
+                                    continue
+                                if candidate_side == "short" and float(f3_ann) < -0.05:
+                                    continue
+
+                        # Hypothesis D2: OI Expansion Trend Confirmation (fresh leverage entering the trend)
+                        if cfg.use_oi_expansion_filter and not ind["oi_chg_7d"].empty and sym in ind["oi_chg_7d"].columns:
+                            oc7 = ind["oi_chg_7d"].at[sig_dt, sym]
+                            if pd.notna(oc7) and float(oc7) < float(cfg.min_oi_chg_7d):
+                                continue
+
                         rk_val = ind["alt_rank_ret"].at[sig_dt, sym] if sym in ind["alt_rank_ret"].columns else np.nan
                         if cfg.use_alt_ranking and pd.isna(rk_val):
                             continue
