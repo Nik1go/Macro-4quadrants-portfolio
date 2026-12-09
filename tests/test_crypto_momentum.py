@@ -494,5 +494,124 @@ class TestExportBundle(unittest.TestCase):
             self.assertNotIn("DEADUSDT", set(late["symbol"]))
 
 
+class TestHourlyPipelineAndSVAR(unittest.TestCase):
+    def test_1h_closed_candles_ms_and_microseconds_and_delisted_preservation(self):
+        import data_fetcher_1h as df1h
+
+        now_1405 = pd.Timestamp("2026-06-15T14:05:00Z")
+        now_ms = int(now_1405.timestamp() * 1000)
+
+        def _row_1h(ts_str, o, c, vol, micro=False):
+            t0 = pd.Timestamp(ts_str, tz="UTC")
+            o_ms = int(t0.timestamp() * 1000)
+            c_ms = int((t0 + pd.Timedelta(hours=1) - pd.Timedelta(milliseconds=1)).timestamp() * 1000)
+            mult = 1000 if micro else 1
+            return [o_ms * mult, str(o), str(max(o, c) * 1.005), str(min(o, c) * 0.995), str(c), str(vol),
+                    c_ms * mult, str(c * vol), 50, str(vol * 0.5), str(c * vol * 0.5), "0"]
+
+        rows = [
+            _row_1h("2026-06-15 12:00:00", 70000, 70200, 800, micro=False),
+            _row_1h("2026-06-15 13:00:00", 70200, 70500, 950, micro=True),   # Binance Vision post-2025 microseconds!
+            _row_1h("2026-06-15 14:00:00", 70500, 70510, 12, micro=False),   # Still open at 14:05 -> MUST be discarded
+        ]
+        parsed = df1h.parse_closed_1h_klines(rows, now_ms=now_ms)
+        self.assertEqual(len(parsed), 2)
+        self.assertEqual(parsed["timestamp"].max(), pd.Timestamp("2026-06-15 13:00:00"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            _, alt_u, _ = df1h._get_1h_dirs(tmp)
+            delisted_df = pd.DataFrame([{
+                "timestamp": pd.Timestamp("2025-02-01 10:00:00"),
+                "open": 5.0, "high": 5.1, "low": 4.9, "close": 5.05, "volume": 1000.0, "quote_volume": 5050.0,
+            }])
+            delisted_path = os.path.join(alt_u, "GONEUSDT.parquet")
+            delisted_df.to_parquet(delisted_path, index=False)
+
+            rest_rows = [
+                _row_1h("2026-06-15 12:00:00", 70000, 70200, 800, micro=False),
+                _row_1h("2026-06-15 13:00:00", 70200, 70500, 950, micro=False),
+                _row_1h("2026-06-15 14:00:00", 70500, 70510, 12, micro=False),
+            ]
+            mock_sess = _MockBinanceSession(
+                klines_by_symbol={"BTCUSDT": rest_rows},
+                status_by_symbol={"GONEUSDT": 400},
+            )
+            df1h.update_1h_symbol("BTCUSDT", alt_u, start_date="2026-06-15", use_vision_for_backfill=False, now_utc=now_1405, session=mock_sess)
+            saved_btc = pd.read_parquet(os.path.join(alt_u, "BTCUSDT.parquet"))
+            self.assertEqual(len(saved_btc), 2)
+            self.assertEqual(saved_btc["timestamp"].max(), pd.Timestamp("2026-06-15 13:00:00"))
+
+            df1h.update_1h_symbol("GONEUSDT", alt_u, start_date="2025-01-01", use_vision_for_backfill=False, now_utc=now_1405, session=mock_sess)
+            self.assertEqual(len(pd.read_parquet(delisted_path)), 1)
+
+    def test_1h_var_svar_and_impulse_study_end_to_end(self):
+        import data_fetcher_1h as df1h
+        from lead_lag_var_1h import run_full_1h_research_suite
+
+        rng = np.random.default_rng(77)
+        n_h = 720  # 30 days of 1H bars
+        ts = pd.date_range("2025-01-01", periods=n_h, freq="h")
+
+        btc_r = rng.normal(0.0, 0.006, size=n_h)
+        for k in (300, 420, 540, 620):
+            btc_r[k : k + 4] = -0.015
+        btc_c = 80000.0 * np.exp(np.cumsum(btc_r))
+        btc_o = np.concatenate([[btc_c[0]], btc_c[:-1]])
+
+        sol_r = 0.9 * btc_r + 0.40 * np.roll(btc_r, 1) + rng.normal(0.0, 0.005, size=n_h)
+        sol_r[0] = 0.0
+        sol_c = 150.0 * np.exp(np.cumsum(sol_r))
+        sol_o = np.concatenate([[sol_c[0]], sol_c[:-1]])
+
+        eth_r = 0.85 * btc_r + 0.25 * np.roll(btc_r, 1) + rng.normal(0.0, 0.004, size=n_h)
+        eth_r[0] = 0.0
+        eth_c = 3000.0 * np.exp(np.cumsum(eth_r))
+        eth_o = np.concatenate([[eth_c[0]], eth_c[:-1]])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root_1h = os.path.join(tmp, "crypto_1h")
+            daily_root = os.path.join(tmp, "crypto")
+            _, alt_u, alt_b = df1h._get_1h_dirs(root_1h)
+            os.makedirs(os.path.join(daily_root, "ALT_USDT"), exist_ok=True)
+            os.makedirs(os.path.join(daily_root, "ALT_BTC"), exist_ok=True)
+
+            for sym, o, c, vol in [
+                ("BTCUSDT", btc_o, btc_c, 1500.0),
+                ("SOLUSDT", sol_o, sol_c, 80000.0),
+                ("ETHUSDT", eth_o, eth_c, 10000.0),
+            ]:
+                v_arr = np.full(n_h, vol)
+                v_arr[290:650] *= 2.0
+                pd.DataFrame({
+                    "timestamp": ts,
+                    "open": o,
+                    "high": np.maximum(o, c) * 1.003,
+                    "low": np.minimum(o, c) * 0.997,
+                    "close": c,
+                    "volume": v_arr,
+                    "quote_volume": c * v_arr,
+                }).to_parquet(os.path.join(alt_u, f"{sym}.parquet"), index=False)
+
+                if sym != "BTCUSDT":
+                    bc = c / btc_c
+                    bo = np.concatenate([[bc[0]], bc[:-1]])
+                    pd.DataFrame({
+                        "timestamp": ts,
+                        "open": bo, "high": bc * 1.002, "low": bc * 0.998, "close": bc,
+                        "volume": v_arr, "quote_volume": bc * v_arr,
+                    }).to_parquet(os.path.join(alt_b, f"{sym[:-4]}BTC.parquet"), index=False)
+
+            payload = run_full_1h_research_suite(
+                start_date="2025-01-05",
+                data_root_1h=root_1h,
+                daily_data_root=daily_root,
+                targets=("DYNAMIC_BASKET_1H", "SOLUSDT", "ETHUSDT"),
+            )
+            self.assertEqual(payload["targets_evaluated"], 3)
+            self.assertTrue(os.path.exists(os.path.join(root_1h, "research_1h", "var_svar_1h_summary.json")))
+            self.assertTrue(os.path.exists(os.path.join(root_1h, "research_1h", "var_svar_1h_irf_basket.csv")))
+            self.assertLess(payload["basket_svar"]["granger_pvalue"], 0.01)
+
+
 if __name__ == "__main__":
     unittest.main()

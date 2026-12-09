@@ -135,6 +135,12 @@ def build_export_zip(
                 p = os.path.join(crypto_dir, fname)
                 if os.path.exists(p):
                     z.write(p, fname)
+            r1h_dir = os.path.join(os.path.dirname(crypto_dir), "crypto_1h", "research_1h")
+            if os.path.exists(r1h_dir):
+                for fname in ("var_svar_1h_summary.json", "var_svar_1h_table.csv", "var_svar_1h_irf_basket.csv", "event_study_1h_summary.csv"):
+                    p = os.path.join(r1h_dir, fname)
+                    if os.path.exists(p):
+                        z.write(p, f"research_1h/{fname}")
 
         z.writestr("config.json", json.dumps(asdict(cfg), indent=2, default=str))
         z.writestr("README_export.md", _README.format(

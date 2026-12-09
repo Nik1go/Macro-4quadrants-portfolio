@@ -941,7 +941,104 @@ def render():
             except Exception as e:
                 st.info(f"Synthese VAR/SVAR indisponible : {e}")
 
-            # ── 4. EXPORT DONNEES (DISCRET, FERME PAR DEFAUT) ──
+            # ── 4. ANALYSE HORAIRE (1H) : SVAR & IMPULSIONS INTRAJOURNALIERES ──
+            st.markdown("---")
+            st.markdown("#### 4. Analyse Horaire (1H) : Dependance Intrajournaliere BTC -> Altcoins")
+            research_1h_dir = os.path.join(PROJECT_ROOT, "data", "crypto_1h", "research_1h")
+            sum_1h_path = os.path.join(research_1h_dir, "var_svar_1h_summary.json")
+            irf_1h_path = os.path.join(research_1h_dir, "var_svar_1h_irf_basket.csv")
+            tbl_1h_path = os.path.join(research_1h_dir, "var_svar_1h_table.csv")
+            ev_1h_path = os.path.join(research_1h_dir, "event_study_1h_summary.csv")
+
+            if not os.path.exists(sum_1h_path):
+                st.info(
+                    "L'etude horaire 1H n'est pas encore generee sur ce serveur. "
+                    "Lancez le backfill 1H puis `lead_lag_var_1h.py` pour activer cette section."
+                )
+            else:
+                with open(sum_1h_path, "r", encoding="utf-8") as f:
+                    s1h = json.load(f)
+                b_svar = s1h.get("basket_svar", {})
+                om1 = b_svar.get("oos_metrics", {})
+                sd1 = b_svar.get("svar_diagnostics", {})
+
+                st.caption(
+                    f"Echantillon 1H : {s1h.get('panel_start', '')} -> {s1h.get('panel_end', '')} "
+                    f"({s1h.get('n_hours_panel', 0)} heures, {s1h.get('n_usdt_symbols', 0)} paires USDT)."
+                )
+                h1, h2, h3, h4 = st.columns(4)
+                h1.metric(
+                    "Part deja passee dans l'heure (h=0)",
+                    f"{sd1.get('pre_entry_abs_share_pct', 0.0):.1f}%",
+                    f"Choc +1 sigma BTC -> {sd1.get('h0_move_pct_1sd_shock', 0.0):+.2f}%",
+                )
+                h2.metric(
+                    "Reaction differee (+1h..+24h)",
+                    f"{sd1.get('cum_delayed_1_to_24h_pct', 0.0):+.3f}%",
+                    f"Pic a +{sd1.get('peak_delayed_hour', 1)}h ({sd1.get('peak_delayed_resp_pct', sd1.get('peak_delayed_response_pct', 0.0)):+.3f}%)",
+                )
+                h3.metric(
+                    "R2 OOS VAR vs AR (HH:00 / HH:05)",
+                    f"{om1.get('r2_oos_open00_pct', 0.0):+.2f}% / {om1.get('r2_oos_post05_pct', 0.0):+.2f}%",
+                    f"DM p (05m) = {om1.get('dm_pvalue_post05', float('nan')):.3f}" if pd.notna(om1.get("dm_pvalue_post05")) else "DM N/A",
+                )
+                h4.metric(
+                    "Granger BTC -> Panier (1H)",
+                    f"p = {b_svar.get('granger_pvalue', float('nan')):.4f}" if pd.notna(b_svar.get("granger_pvalue")) else "N/A",
+                    f"Lag BIC : {b_svar.get('lag_order_hours', 1)}h | rho = {sd1.get('residual_corr_contemp', 0.0):.2f}",
+                )
+
+                if os.path.exists(irf_1h_path):
+                    irf1 = pd.read_csv(irf_1h_path)
+                    fig_irf1 = go.Figure()
+                    bcols1 = ["#ff9f43"] + [COLOR_ACCENT] * (len(irf1) - 1)
+                    fig_irf1.add_trace(go.Bar(
+                        x=["h=0 (Meme heure)" if h == 0 else f"+{int(h)}h" for h in irf1["horizon_hours"]],
+                        y=irf1["alt_resp_order_BTC_first_pct"],
+                        name="SVAR 1H [BTC -> Panier Alts]",
+                        marker_color=bcols1,
+                    ))
+                    fig_irf1.add_trace(go.Scatter(
+                        x=["h=0 (Meme heure)" if h == 0 else f"+{int(h)}h" for h in irf1["horizon_hours"]],
+                        y=irf1["alt_resp_order_ALT_first_pct"],
+                        mode="lines+markers",
+                        name="Ordre inverse [Alts -> BTC]",
+                        line=dict(color="#ff6b81", width=1.6, dash="dash"),
+                    ))
+                    fig_irf1.add_hline(y=0, line_dash="dash", line_color=COLOR_ZERO_GREY)
+                    _dark_plotly_layout(
+                        fig_irf1,
+                        "Reponse impulsionnelle horaire (SVAR 1H) a un choc BTC (+1 sigma) : heure h=0 (orange) vs +1h..+24h (bleu)",
+                        height=340,
+                    )
+                    st.plotly_chart(fig_irf1, use_container_width=True)
+
+                if os.path.exists(ev_1h_path):
+                    ev1 = pd.read_csv(ev_1h_path)
+                    if not ev1.empty:
+                        st.markdown("##### Impulsions BTC 4H -> Rendement net Panier 3 Alts (entree HH:05 UTC)")
+                        fig_ev1 = go.Figure()
+                        for side_k, lbl_k, col_k in [("short", "Short (Panier 3 Alts)", COLOR_NEG_RED), ("long", "Long (Panier 3 Alts)", COLOR_POS_GREEN)]:
+                            sub1 = ev1[ev1["side"] == side_k]
+                            if not sub1.empty:
+                                fig_ev1.add_trace(go.Bar(
+                                    name=lbl_k,
+                                    x=[f"+{int(h)}h" for h in sub1["horizon_hours"]],
+                                    y=sub1["alt_median_net_pct"],
+                                    marker_color=col_k,
+                                ))
+                        fig_ev1.update_layout(barmode="group")
+                        fig_ev1.add_hline(y=0, line_dash="dash", line_color=COLOR_ZERO_GREY)
+                        _dark_plotly_layout(fig_ev1, "Mediane nette post-HH:05 apres impulsion BTC 4H (Short vs Long)", height=310)
+                        st.plotly_chart(fig_ev1, use_container_width=True)
+
+                if os.path.exists(tbl_1h_path):
+                    with st.expander("Detail VAR/SVAR 1H par actif & tableau des impulsions", expanded=False):
+                        st.dataframe(pd.read_csv(tbl_1h_path), use_container_width=True, hide_index=True)
+                        if os.path.exists(ev_1h_path):
+                            st.dataframe(pd.read_csv(ev_1h_path), use_container_width=True, hide_index=True)
+
+            # ── 5. EXPORT DONNEES (DISCRET, FERME PAR DEFAUT) ──
             st.markdown("---")
             with st.expander("Export des donnees de recherche (CSV / ZIP)", expanded=False):
                 st.markdown("Exporte les prix USDT et ALT/BTC, l'univers point-in-time, les evenements et les trades en archive ZIP.")
