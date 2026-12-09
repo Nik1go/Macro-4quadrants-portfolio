@@ -43,8 +43,13 @@ class StrategyConfig:
     top_n: int = 20
     archived_only: bool = False
 
+    # Direction & portfolio basket size (Short-only, 3-crypto equal-weight basket by default)
+    allow_long: bool = False
+    allow_short: bool = True
+    basket_size: int = 3
+
     # Independent filter toggles (True = active, False = genuinely removed)
-    use_skew_filter: bool = True
+    use_skew_filter: bool = False
     use_vol_filter: bool = True
     use_btc_move_filter: bool = True
     use_btc_trend_filter: bool = True
@@ -588,11 +593,20 @@ def run_event_and_portfolio_study(
     events_records = []
     trades_records = []
 
-    # Single-slot portfolio state (100% allocation, 1 position at a time)
+    # Multi-slot portfolio state (equal weight across up to `basket_size` simultaneous positions, no Kelly, no auto-hedge)
     init_cash = 10000.0
     equity_cash = init_cash
-    open_pos = None  # dict with symbol, side, entry_dt, entry_idx, entry_px_eff, raw_entry_px, qty, notional, peak, trough, streak, event_id
+    basket_slots = max(1, int(cfg.basket_size))
+    open_positions: List[dict] = []
     equity_curve = []
+
+    allowed_sides = []
+    if cfg.allow_long:
+        allowed_sides.append("long")
+    if cfg.allow_short:
+        allowed_sides.append("short")
+    if not allowed_sides:
+        allowed_sides = ["short"]
 
     for exec_idx in exec_indices:
         exec_dt = panel.dates[exec_idx]
@@ -600,8 +614,9 @@ def run_event_and_portfolio_study(
         sig_dt = panel.dates[sig_idx]
         active_univ, univ_source = universe_by_date.get(sig_dt, ([], "missing"))
 
-        # ── 1. PORTFOLIO EXIT EVALUATION (if holding a position) ──
-        if open_pos is not None:
+        # ── 1. PORTFOLIO EXIT EVALUATION (per open position in basket) ──
+        still_open = []
+        for open_pos in open_positions:
             psym = open_pos["symbol"]
             pside = open_pos["side"]
             fresh_on_sig = bool(panel.fresh_usdt.at[sig_dt, psym]) if psym in panel.fresh_usdt.columns else False
@@ -609,7 +624,6 @@ def run_event_and_portfolio_study(
 
             exit_reason = None
             if not fresh_on_sig or not fresh_on_exec:
-                # Stale / delisted protection: close at last genuinely traded price rather than holding a frozen price!
                 exit_reason = "stale_or_delisted_protection"
             else:
                 cur_close = float(panel.usdt_close.at[sig_dt, psym])
@@ -618,7 +632,7 @@ def run_event_and_portfolio_study(
                 else:
                     open_pos["trough"] = min(open_pos["trough"], cur_close)
 
-                # Basket underperformance stop (measured against active universe on sig_dt)
+                # Basket underperformance/outperformance stop (measured against active universe on sig_dt)
                 if cfg.use_basket_stop and psym in ind["daily_ret"].columns:
                     r_sym = ind["daily_ret"].at[sig_dt, psym]
                     b_cols = [s for s in active_univ if s in ind["daily_ret"].columns]
@@ -652,7 +666,6 @@ def run_event_and_portfolio_study(
                     raw_exit_open = float(panel.usdt_open.at[exec_dt, psym])
                     exit_high = float(panel.usdt_high.at[exec_dt, psym])
                     exit_low = float(panel.usdt_low.at[exec_dt, psym])
-                    # Exiting a long sells (adverse = lower); exiting a short buys (adverse = higher)
                     close_side = "short" if pside == "long" else "long"
                     modeled_exit_px, _ = _modeled_entry_price(
                         close_side, raw_exit_open, exit_high, exit_low, cfg.exec_delay_mode, cfg.delay_bps
@@ -663,13 +676,14 @@ def run_event_and_portfolio_study(
                 net_ret = _signed_net_return(pside, open_pos["modeled_entry_px"], modeled_exit_px, one_way_cost)
                 if pd.isna(net_ret):
                     net_ret = 0.0
-                new_equity = open_pos["notional"] * (1.0 + net_ret)
-                pnl_usd = new_equity - open_pos["notional"]
-                equity_cash = max(0.0, new_equity)
+                returned_cash = max(0.0, open_pos["notional"] * (1.0 + net_ret))
+                pnl_usd = returned_cash - open_pos["notional"]
+                equity_cash += returned_cash
 
                 btc_in = float(panel.usdt_open.at[open_pos["entry_dt"], "BTCUSDT"])
                 btc_out = float(panel.usdt_open.at[exec_dt, "BTCUSDT"])
                 btc_same_ret = _signed_net_return(pside, btc_in, btc_out, one_way_cost)
+                port_impact_pct = (pnl_usd / max(1e-9, open_pos["portfolio_equity_at_entry"])) * 100.0
 
                 trades_records.append({
                     "event_id": open_pos["event_id"],
@@ -683,6 +697,8 @@ def run_event_and_portfolio_study(
                     "modeled_00h05_entry": round(open_pos["modeled_entry_px"], 6),
                     "modeled_00h05_exit": round(modeled_exit_px, 6),
                     "net_return_pct": round(net_ret * 100.0, 4),
+                    "portfolio_impact_pct": round(port_impact_pct, 4),
+                    "notional_usd": round(open_pos["notional"], 2),
                     "btc_same_dir_net_pct": round(btc_same_ret * 100.0, 4) if pd.notna(btc_same_ret) else np.nan,
                     "pnl_usd": round(pnl_usd, 2),
                     "equity_after": round(equity_cash, 2),
@@ -690,11 +706,16 @@ def run_event_and_portfolio_study(
                     "universe_source": open_pos["univ_source"],
                 })
                 if open_pos["event_id"] is not None and open_pos["event_id"] < len(events_records):
-                    events_records[open_pos["event_id"]]["portfolio_trade_net_pct"] = round(net_ret * 100.0, 4)
+                    prev_tr = events_records[open_pos["event_id"]].get("portfolio_trade_net_pct")
+                    if pd.isna(prev_tr):
+                        events_records[open_pos["event_id"]]["portfolio_trade_net_pct"] = round(net_ret * 100.0, 4)
+                    else:
+                        events_records[open_pos["event_id"]]["portfolio_trade_net_pct"] = round(0.5 * (prev_tr + net_ret * 100.0), 4)
                     events_records[open_pos["event_id"]]["portfolio_exit_date"] = exec_dt.strftime("%Y-%m-%d")
                     events_records[open_pos["event_id"]]["portfolio_exit_reason"] = exit_reason
-
-                open_pos = None
+            else:
+                still_open.append(open_pos)
+        open_positions = still_open
 
         # ── 2. EVENT DETECTION ON `sig_dt` (observable at `exec_dt 00:05 UTC`) ──
         skip_for_archive_mode = cfg.archived_only and (univ_source != "archived")
@@ -705,7 +726,6 @@ def run_event_and_portfolio_study(
             btc_sd = ind["btc_std"].at[sig_dt]
             btc_sk = ind["btc_skew"].at[sig_dt]
 
-            # Check whether required BTC statistics are non-NaN
             need_move_stats = cfg.use_btc_move_filter
             need_skew_stats = cfg.use_skew_filter
             stats_valid = True
@@ -717,7 +737,7 @@ def run_event_and_portfolio_study(
             if stats_valid:
                 vol_pass = bool(ind["btc_vol_ok"].at[sig_dt]) if cfg.use_vol_filter else True
 
-                for candidate_side in ("long", "short"):
+                for candidate_side in allowed_sides:
                     if candidate_side == "long":
                         skew_pass = (btc_sk > float(cfg.skew_thresh)) if cfg.use_skew_filter else True
                         move_pass = (btc_r > (btc_m + float(cfg.std_mult) * btc_sd)) if cfg.use_btc_move_filter else True
@@ -730,10 +750,8 @@ def run_event_and_portfolio_study(
                     if not (vol_pass and skew_pass and move_pass and trend_pass):
                         continue
 
-                    # Filter eligible altcoins in point-in-time active universe
                     eligible = []
                     for sym in active_univ:
-                        # Must be genuinely fresh on BOTH signal close `sig_dt` and entry day `exec_dt`
                         if not bool(panel.fresh_usdt.at[sig_dt, sym]) or not bool(panel.fresh_usdt.at[exec_dt, sym]):
                             continue
                         if cfg.use_alt_btc_filter:
@@ -752,27 +770,39 @@ def run_event_and_portfolio_study(
                     if not eligible:
                         continue
 
-                    # Select target altcoin
                     if cfg.use_alt_ranking:
                         eligible.sort(key=lambda x: x[1], reverse=(candidate_side == "long"))
-                        sel_sym, sel_rank_ret = eligible[0]
+                        selected_items = eligible[:basket_slots]
                     else:
-                        # Without momentum ranking filter: evaluate median-ranked eligible alt for single-slot,
-                        # and record equal-weighted basket for event study
-                        eligible.sort(key=lambda x: x[1], reverse=(candidate_side == "long"))
-                        mid_i = len(eligible) // 2
-                        sel_sym, sel_rank_ret = eligible[mid_i]
+                        # Without momentum ranking: select top-K most liquid eligible (active_univ is volume-ranked)
+                        selected_items = eligible[:basket_slots]
 
+                    selected_syms = [x[0] for x in selected_items]
+                    sel_sym = selected_syms[0]
+                    sel_rank_ret = float(np.mean([x[1] for x in selected_items]))
                     elig_syms = [x[0] for x in eligible]
 
-                    raw_open = float(panel.usdt_open.at[exec_dt, sel_sym])
-                    raw_high = float(panel.usdt_high.at[exec_dt, sel_sym])
-                    raw_low = float(panel.usdt_low.at[exec_dt, sel_sym])
-                    mod_entry, delay_pen_bps = _modeled_entry_price(
-                        candidate_side, raw_open, raw_high, raw_low, cfg.exec_delay_mode, cfg.delay_bps
-                    )
-                    if pd.isna(mod_entry) or mod_entry <= 0:
+                    # Pre-compute modeled entry prices for every eligible basket constituent
+                    bask_entries = {}
+                    bask_opens = {}
+                    bask_delays = {}
+                    for bsym in elig_syms:
+                        bo = float(panel.usdt_open.at[exec_dt, bsym])
+                        bh = float(panel.usdt_high.at[exec_dt, bsym])
+                        bl = float(panel.usdt_low.at[exec_dt, bsym])
+                        be, bpen = _modeled_entry_price(candidate_side, bo, bh, bl, cfg.exec_delay_mode, cfg.delay_bps)
+                        if pd.notna(be) and be > 0:
+                            bask_entries[bsym] = be
+                            bask_opens[bsym] = bo
+                            bask_delays[bsym] = bpen
+
+                    selected_syms = [s for s in selected_syms if s in bask_entries]
+                    if not selected_syms:
                         continue
+                    sel_sym = selected_syms[0]
+                    raw_open = bask_opens[sel_sym]
+                    mod_entry = bask_entries[sel_sym]
+                    delay_pen_bps = float(np.mean([bask_delays[s] for s in selected_syms]))
 
                     btc_open_exec = float(panel.usdt_open.at[exec_dt, "BTCUSDT"])
                     btc_high_exec = float(panel.usdt_high.at[exec_dt, "BTCUSDT"])
@@ -784,9 +814,13 @@ def run_event_and_portfolio_study(
                     move_start_idx = max(0, sig_idx - int(cfg.btc_ret_window))
                     move_start_dt = panel.dates[move_start_idx]
 
-                    ev_id = len(events_records)
-                    took_in_pf = open_pos is None
+                    held_syms = {p["symbol"] for p in open_positions}
+                    free_slots = basket_slots - len(open_positions)
+                    picks_for_pf = [s for s in selected_syms if s not in held_syms][:free_slots] if (free_slots > 0 and equity_cash > 1.0) else []
+                    took_in_pf = len(picks_for_pf) > 0
 
+                    ev_id = len(events_records)
+                    sel_label = ", ".join(selected_syms) if cfg.use_alt_ranking else f"BASKET({len(elig_syms)})"
                     ev_row = {
                         "event_id": ev_id,
                         "side": candidate_side,
@@ -797,8 +831,9 @@ def run_event_and_portfolio_study(
                         "universe_source": univ_source,
                         "n_active_universe": len(active_univ),
                         "n_eligible_alts": len(elig_syms),
-                        "selected_symbol": sel_sym if cfg.use_alt_ranking else f"BASKET({len(elig_syms)})/{sel_sym}",
+                        "selected_symbol": sel_label,
                         "traded_symbol": sel_sym,
+                        "basket_picked": len(selected_syms),
                         "btc_move_pct": round(float(btc_r) * 100.0, 3) if pd.notna(btc_r) else np.nan,
                         "btc_skew": round(float(btc_sk), 4) if pd.notna(btc_sk) else np.nan,
                         "alt_pre_rank_ret_pct": round(sel_rank_ret * 100.0, 3),
@@ -811,16 +846,6 @@ def run_event_and_portfolio_study(
                         "portfolio_exit_date": None,
                         "portfolio_exit_reason": None,
                     }
-
-                    # Pre-compute modeled entry prices for every eligible basket constituent
-                    bask_entries = {}
-                    for bsym in elig_syms:
-                        bo = float(panel.usdt_open.at[exec_dt, bsym])
-                        bh = float(panel.usdt_high.at[exec_dt, bsym])
-                        bl = float(panel.usdt_low.at[exec_dt, bsym])
-                        be, _ = _modeled_entry_price(candidate_side, bo, bh, bl, cfg.exec_delay_mode, cfg.delay_bps)
-                        if pd.notna(be) and be > 0:
-                            bask_entries[bsym] = be
 
                     # Forward returns at h = 1, 3, 5, 10 trading days after entry
                     for h in horizons:
@@ -837,18 +862,20 @@ def run_event_and_portfolio_study(
                         btc_ret_h = _signed_net_return(candidate_side, btc_mod_entry, btc_out_h, one_way_cost)
 
                         bask_rets_h = []
+                        sel_rets_h = []
+                        sel_set = set(selected_syms)
                         for bsym, b_in in bask_entries.items():
                             b_out = _last_valid_close_up_to(panel, bsym, exec_idx, target_idx)
                             br = _signed_net_return(candidate_side, b_in, b_out, one_way_cost)
                             if pd.notna(br):
                                 bask_rets_h.append(br)
+                                if bsym in sel_set:
+                                    sel_rets_h.append(br)
                         basket_ret_h = float(np.mean(bask_rets_h)) if bask_rets_h else np.nan
 
                         if cfg.use_alt_ranking:
-                            alt_out_h = _last_valid_close_up_to(panel, sel_sym, exec_idx, target_idx)
-                            alt_ret_h = _signed_net_return(candidate_side, mod_entry, alt_out_h, one_way_cost)
+                            alt_ret_h = float(np.mean(sel_rets_h)) if sel_rets_h else np.nan
                         else:
-                            # When ranking filter is disabled, the strategy target IS the equal-weighted eligible basket
                             alt_ret_h = basket_ret_h
 
                         ev_row[f"alt_net_{h}d_pct"] = round(alt_ret_h * 100.0, 4) if pd.notna(alt_ret_h) else np.nan
@@ -867,31 +894,37 @@ def run_event_and_portfolio_study(
 
                     events_records.append(ev_row)
 
-                    # Open single-slot portfolio position if free
-                    if open_pos is None:
-                        open_pos = {
-                            "event_id": ev_id,
-                            "symbol": sel_sym,
-                            "side": candidate_side,
-                            "signal_dt": sig_dt,
-                            "entry_dt": exec_dt,
-                            "entry_idx": exec_idx,
-                            "raw_entry_px": raw_open,
-                            "modeled_entry_px": mod_entry,
-                            "notional": equity_cash,
-                            "peak": max(mod_entry, float(panel.usdt_close.at[exec_dt, sel_sym])),
-                            "trough": min(mod_entry, float(panel.usdt_close.at[exec_dt, sel_sym])),
-                            "streak": 0,
-                            "univ_source": univ_source,
-                        }
+                    # Open equal-weight positions in available basket slots
+                    if picks_for_pf:
+                        cur_pf_eq = equity_cash + sum(p["notional"] for p in open_positions)
+                        alloc_per_slot = equity_cash / float(free_slots)
+                        for psym in picks_for_pf:
+                            equity_cash -= alloc_per_slot
+                            pe_px = bask_entries[psym]
+                            po_px = bask_opens[psym]
+                            c_exec = float(panel.usdt_close.at[exec_dt, psym])
+                            open_positions.append({
+                                "event_id": ev_id,
+                                "symbol": psym,
+                                "side": candidate_side,
+                                "signal_dt": sig_dt,
+                                "entry_dt": exec_dt,
+                                "entry_idx": exec_idx,
+                                "raw_entry_px": po_px,
+                                "modeled_entry_px": pe_px,
+                                "notional": alloc_per_slot,
+                                "portfolio_equity_at_entry": max(1.0, cur_pf_eq),
+                                "peak": max(pe_px, c_exec),
+                                "trough": min(pe_px, c_exec),
+                                "streak": 0,
+                                "univ_source": univ_source,
+                            })
 
         # ── 3. DAILY MARK-TO-MARKET EQUITY ──
-        if open_pos is None:
-            mtm_eq = equity_cash
-        else:
+        mtm_eq = equity_cash
+        for open_pos in open_positions:
             psym = open_pos["symbol"]
             mtm_px = _last_valid_close_up_to(panel, psym, open_pos["entry_idx"], exec_idx)
-            # Mark-to-market includes entry cost already incurred
             if pd.notna(mtm_px) and mtm_px > 0:
                 if open_pos["side"] == "long":
                     eff_in = open_pos["modeled_entry_px"] * (1.0 + one_way_cost)
@@ -899,50 +932,55 @@ def run_event_and_portfolio_study(
                 else:
                     eff_in = open_pos["modeled_entry_px"] * max(1e-6, 1.0 - one_way_cost)
                     mtm_ret = (eff_in - mtm_px) / eff_in
-                mtm_eq = max(0.0, open_pos["notional"] * (1.0 + mtm_ret))
+                mtm_eq += max(0.0, open_pos["notional"] * (1.0 + mtm_ret))
             else:
-                mtm_eq = open_pos["notional"]
+                mtm_eq += open_pos["notional"]
 
         equity_curve.append({"date": exec_dt, "Momentum_Equity": mtm_eq})
 
-    # Close any still-open position at end of sample for complete trade accounting
-    if open_pos is not None and len(exec_indices) > 0:
+    # Close any still-open positions at end of sample for complete trade accounting
+    if open_positions and len(exec_indices) > 0:
         last_idx = exec_indices[-1]
         last_dt = panel.dates[last_idx]
-        psym = open_pos["symbol"]
-        pside = open_pos["side"]
-        last_px = _last_valid_close_up_to(panel, psym, open_pos["entry_idx"], last_idx)
-        net_ret = _signed_net_return(pside, open_pos["modeled_entry_px"], last_px, one_way_cost)
-        if pd.isna(net_ret):
-            net_ret = 0.0
-        new_eq = open_pos["notional"] * (1.0 + net_ret)
-        pnl_usd = new_eq - open_pos["notional"]
-        btc_in = float(panel.usdt_open.at[open_pos["entry_dt"], "BTCUSDT"])
-        btc_out = float(panel.usdt_close.at[last_dt, "BTCUSDT"])
-        btc_same_ret = _signed_net_return(pside, btc_in, btc_out, one_way_cost)
+        for open_pos in open_positions:
+            psym = open_pos["symbol"]
+            pside = open_pos["side"]
+            last_px = _last_valid_close_up_to(panel, psym, open_pos["entry_idx"], last_idx)
+            net_ret = _signed_net_return(pside, open_pos["modeled_entry_px"], last_px, one_way_cost)
+            if pd.isna(net_ret):
+                net_ret = 0.0
+            returned_cash = max(0.0, open_pos["notional"] * (1.0 + net_ret))
+            pnl_usd = returned_cash - open_pos["notional"]
+            equity_cash += returned_cash
+            btc_in = float(panel.usdt_open.at[open_pos["entry_dt"], "BTCUSDT"])
+            btc_out = float(panel.usdt_close.at[last_dt, "BTCUSDT"])
+            btc_same_ret = _signed_net_return(pside, btc_in, btc_out, one_way_cost)
+            port_impact_pct = (pnl_usd / max(1e-9, open_pos["portfolio_equity_at_entry"])) * 100.0
 
-        trades_records.append({
-            "event_id": open_pos["event_id"],
-            "symbol": psym,
-            "side": pside,
-            "signal_date": open_pos["signal_dt"].strftime("%Y-%m-%d"),
-            "entry_date": open_pos["entry_dt"].strftime("%Y-%m-%d"),
-            "exit_date": last_dt.strftime("%Y-%m-%d"),
-            "holding_days": int((last_dt - open_pos["entry_dt"]).days),
-            "open_00h00_entry": round(open_pos["raw_entry_px"], 6),
-            "modeled_00h05_entry": round(open_pos["modeled_entry_px"], 6),
-            "modeled_00h05_exit": round(last_px, 6) if pd.notna(last_px) else np.nan,
-            "net_return_pct": round(net_ret * 100.0, 4),
-            "btc_same_dir_net_pct": round(btc_same_ret * 100.0, 4) if pd.notna(btc_same_ret) else np.nan,
-            "pnl_usd": round(pnl_usd, 2),
-            "equity_after": round(max(0.0, new_eq), 2),
-            "exit_reason": "open_end_of_sample",
-            "universe_source": open_pos["univ_source"],
-        })
-        if open_pos["event_id"] is not None and open_pos["event_id"] < len(events_records):
-            events_records[open_pos["event_id"]]["portfolio_trade_net_pct"] = round(net_ret * 100.0, 4)
-            events_records[open_pos["event_id"]]["portfolio_exit_date"] = last_dt.strftime("%Y-%m-%d")
-            events_records[open_pos["event_id"]]["portfolio_exit_reason"] = "open_end_of_sample"
+            trades_records.append({
+                "event_id": open_pos["event_id"],
+                "symbol": psym,
+                "side": pside,
+                "signal_date": open_pos["signal_dt"].strftime("%Y-%m-%d"),
+                "entry_date": open_pos["entry_dt"].strftime("%Y-%m-%d"),
+                "exit_date": last_dt.strftime("%Y-%m-%d"),
+                "holding_days": int((last_dt - open_pos["entry_dt"]).days),
+                "open_00h00_entry": round(open_pos["raw_entry_px"], 6),
+                "modeled_00h05_entry": round(open_pos["modeled_entry_px"], 6),
+                "modeled_00h05_exit": round(last_px, 6) if pd.notna(last_px) else np.nan,
+                "net_return_pct": round(net_ret * 100.0, 4),
+                "portfolio_impact_pct": round(port_impact_pct, 4),
+                "notional_usd": round(open_pos["notional"], 2),
+                "btc_same_dir_net_pct": round(btc_same_ret * 100.0, 4) if pd.notna(btc_same_ret) else np.nan,
+                "pnl_usd": round(pnl_usd, 2),
+                "equity_after": round(equity_cash, 2),
+                "exit_reason": "open_end_of_sample",
+                "universe_source": open_pos["univ_source"],
+            })
+            if open_pos["event_id"] is not None and open_pos["event_id"] < len(events_records):
+                events_records[open_pos["event_id"]]["portfolio_trade_net_pct"] = round(net_ret * 100.0, 4)
+                events_records[open_pos["event_id"]]["portfolio_exit_date"] = last_dt.strftime("%Y-%m-%d")
+                events_records[open_pos["event_id"]]["portfolio_exit_reason"] = "open_end_of_sample"
 
     events_df = pd.DataFrame(events_records)
     trades_df = pd.DataFrame(trades_records)
@@ -1014,10 +1052,18 @@ def compute_portfolio_metrics(equity_df: pd.DataFrame, trades_df: pd.DataFrame, 
     n_long = int((trades_df["side"] == "long").sum())
     n_short = int((trades_df["side"] == "short").sum())
 
-    best_idx = int(tr_rets.idxmax())
-    top1_ret_pct = float(tr_rets.loc[best_idx] * 100.0)
-    ex_top1_rets = tr_rets.drop(index=best_idx)
-    ex_top1_tot_pct = float((np.prod(1.0 + ex_top1_rets.values) - 1.0) * 100.0) if len(ex_top1_rets) > 0 else 0.0
+    if "portfolio_impact_pct" in trades_df.columns and trades_df["portfolio_impact_pct"].notna().any():
+        imp = trades_df["portfolio_impact_pct"].astype(float) / 100.0
+        best_idx = int(imp.idxmax())
+        top1_ret_pct = float(tr_rets.loc[best_idx] * 100.0)
+        best_imp = float(imp.loc[best_idx])
+        # Exact portfolio return removing the single best trade's weighted contribution
+        ex_top1_tot_pct = float((((1.0 + tot_ret_pct / 100.0) / max(1e-6, 1.0 + best_imp)) - 1.0) * 100.0)
+    else:
+        best_idx = int(tr_rets.idxmax())
+        top1_ret_pct = float(tr_rets.loc[best_idx] * 100.0)
+        ex_top1_rets = tr_rets.drop(index=best_idx)
+        ex_top1_tot_pct = float((np.prod(1.0 + ex_top1_rets.values) - 1.0) * 100.0) if len(ex_top1_rets) > 0 else 0.0
 
     pos_gains = trades_df.loc[trades_df["pnl_usd"] > 0, "pnl_usd"].sum()
     best_pnl = float(trades_df["pnl_usd"].max())

@@ -345,6 +345,9 @@ class TestCryptoMomentumSuite(unittest.TestCase):
             base_kw = dict(
                 start_date=start_dt,
                 top_n=2,
+                allow_long=True,
+                allow_short=True,
+                basket_size=1,
                 use_vol_filter=False,
                 use_btc_move_filter=False,
                 use_btc_trend_filter=False,
@@ -359,6 +362,19 @@ class TestCryptoMomentumSuite(unittest.TestCase):
             # With skew_thresh=0.0 ON, on any day only Long (skew>0) OR Short (skew<0) can trigger (1 event/day).
             # With use_skew_filter=False, BOTH Long and Short pass when all other directional filters are OFF (2 events/day)!
             self.assertGreater(len(st_skew_off["events_df"]), len(st_skew_zero["events_df"]))
+
+            # Default config must be Short-only, No Skewness, Basket of 3
+            default_cfg = StrategyConfig(start_date=start_dt, top_n=5, use_btc_move_filter=False, use_btc_trend_filter=False, use_alt_btc_filter=False, use_vol_filter=False)
+            self.assertFalse(default_cfg.allow_long)
+            self.assertTrue(default_cfg.allow_short)
+            self.assertFalse(default_cfg.use_skew_filter)
+            self.assertEqual(default_cfg.basket_size, 3)
+            st_def = run_event_and_portfolio_study(panel, default_cfg)
+            self.assertFalse(st_def["events_df"].empty)
+            self.assertTrue((st_def["events_df"]["side"] == "short").all())
+            self.assertGreaterEqual(int(st_def["events_df"]["basket_picked"].max()), 2)
+            self.assertLessEqual(int(st_def["events_df"]["basket_picked"].max()), 3)
+            self.assertTrue((st_def["trades_df"]["side"] == "short").all())
 
             # Overlap-adjusted CI must cluster consecutive daily events into fewer independent episodes
             ev = st_skew_zero["events_df"]

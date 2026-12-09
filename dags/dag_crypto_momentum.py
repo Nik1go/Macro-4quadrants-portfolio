@@ -35,7 +35,8 @@ if PROJECT_ROOT not in sys.path:
 
 # === Strategy Parameters ===
 SMA_PERIOD = 50
-ROLL_LOOKBACK = 600
+ROLL_LOOKBACK = 120
+BASKET_SIZE = 3
 START_DATE = "2020-01-01"
 DRY_RUN = True  # Set to False to execute on Binance Testnet
 
@@ -71,6 +72,7 @@ def task_fetch_data(**kwargs):
 
 def task_calc_indicators(**kwargs):
     """Task 2: Calculate all technical indicators."""
+    import pandas as pd
     from indicators.calc_indicators import compute_all_indicators
 
     print("=" * 60)
@@ -91,52 +93,23 @@ def task_calc_indicators(**kwargs):
     above = indicators["btc_above_sma_2d"].iloc[-1]
     below = indicators["btc_below_sma_2d"].iloc[-1]
 
-    long_threshold = btc_med + 0.5 * btc_std
     short_threshold = btc_med - 0.5 * btc_std
+    vol_ok = bool(indicators.get("btc_vol_confirm", pd.Series([True])).iloc[-1])
 
     print(f"\n BTC Close: ${btc_close:,.0f}")
     print(f" BTC SMA({SMA_PERIOD}): ${btc_sma:,.0f}")
     print(f" BTC 5D Return: {btc_ret:.2%}")
-    print(f" Rolling Median (5D): {btc_med:.2%}")
-    print(f" Rolling StdDev (5D): {btc_std:.2%}")
-    print(f" Long Threshold (Med + 0.5σ): {long_threshold:.2%}  {'✅ TRIGGERED' if btc_ret > long_threshold else '❌ Not met'}")
-    print(f" Short Threshold (Med - 0.5σ): {short_threshold:.2%}  {'✅ TRIGGERED' if btc_ret < short_threshold else '❌ Not met'}")
-    print(f" BTC > SMA (2d): {above}")
-    print(f" BTC < SMA (2d): {below}")
+    print(f" Rolling Median (5D): {btc_med:.2%} | StdDev: {btc_std:.2%}")
+    print(f" Short Threshold (Med - 0.5s): {short_threshold:.2%}  {'TRIGGERED' if btc_ret < short_threshold else 'Not met'}")
+    print(f" BTC < SMA (2d): {below} | Volume > SMA(20): {vol_ok}")
 
-    # ── Preview: which altcoins would be selected ──
-    import pandas as pd
+    # Preview: Top 3 Short altcoins selected (Short-only, no Skewness)
     today_idx = len(indicators["btc_ret_5d"]) - 1
     today = indicators["btc_ret_5d"].index[today_idx]
     alt_btc_cols = list(indicators["alt_btc_closes"].columns)
 
-    # Long candidate preview
-    long_conditions_met = (btc_ret > long_threshold) and above
-    print(f"\n{'─' * 50}")
-    if long_conditions_met:
-        long_filtered = []
-        for sym in alt_btc_cols:
-            if sym in indicators["alt_btc_above_sma_2d"].columns:
-                if indicators["alt_btc_above_sma_2d"].at[today, sym]:
-                    usdt_sym = sym.replace("BTC", "USDT")
-                    if usdt_sym in indicators["ret_3d"].columns:
-                        ret_val = indicators["ret_3d"].at[today, usdt_sym]
-                        if pd.notna(ret_val):
-                            long_filtered.append((usdt_sym, ret_val))
-        if long_filtered:
-            long_filtered.sort(key=lambda x: x[1], reverse=True)
-            print(f"LONG SIGNAL PREVIEW — {len(long_filtered)} alts pass filter:")
-            for sym, ret in long_filtered:
-                marker = "⭐" if sym == long_filtered[0][0] else "  "
-                print(f"   {marker} {sym:<12s}  3D ret: {ret:+.2%}")
-            print(f"   → Crypto star du moment: {long_filtered[0][0]} ({long_filtered[0][1]:+.2%})")
-        else:
-            print("LONG: BTC conditions  mais aucune alt ne passe le filtre ALT/BTC > SMA (2d)")
-    else:
-        print("LONG: Pas de signal (conditions BTC non remplies)")
-
-    # Short candidate preview
-    short_conditions_met = (btc_ret < short_threshold) and below
+    short_conditions_met = (btc_ret < short_threshold) and below and vol_ok
+    print(f"\n{'-' * 50}")
     if short_conditions_met:
         short_filtered = []
         for sym in alt_btc_cols:
@@ -149,16 +122,15 @@ def task_calc_indicators(**kwargs):
                             short_filtered.append((usdt_sym, ret_val))
         if short_filtered:
             short_filtered.sort(key=lambda x: x[1])
-            print(f"SHORT SIGNAL PREVIEW — {len(short_filtered)} alts pass filter:")
-            for sym, ret in short_filtered:
-                marker = "💀" if sym == short_filtered[0][0] else "  "
-                print(f"   {marker} {sym:<12s}  3D ret: {ret:+.2%}")
-            print(f"   → Crypto  absente du moment: {short_filtered[0][0]} ({short_filtered[0][1]:+.2%})")
+            top_picks = short_filtered[:BASKET_SIZE]
+            print(f"SHORT BASKET PREVIEW - {len(short_filtered)} eligible alts, top {len(top_picks)} selected:")
+            for idx, (sym, ret) in enumerate(top_picks, 1):
+                print(f"   {idx}. {sym:<12s}  3D ret: {ret:+.2%}")
         else:
-            print("SHORT: BTC conditions  mais aucune alt ne passe le filtre ALT/BTC < SMA (2d)")
+            print("SHORT: BTC conditions met, no alt passes ALT/BTC < SMA (2d)")
     else:
         print("SHORT: Pas de signal (conditions BTC non remplies)")
-    print(f"{'─' * 50}")
+    print(f"{'-' * 50}")
 
     # Store indicators in XCom (serializable summary only)
     kwargs['ti'].xcom_push(key='btc_close', value=float(btc_close))
@@ -180,7 +152,7 @@ def task_generate_signals(**kwargs):
         sma_period=SMA_PERIOD,
         roll_lookback=ROLL_LOOKBACK
     )
-    report, state = generate_daily_signals(indicators)
+    report, state = generate_daily_signals(indicators, basket_size=BASKET_SIZE)
 
     # Log summary
     print(f"\n Date: {report['date']}")

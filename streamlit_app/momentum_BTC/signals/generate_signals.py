@@ -167,98 +167,40 @@ def evaluate_exits(state, indicators, today_idx):
     return exits
 
 
-def evaluate_long_entry(indicators, today_idx, alt_btc_cols, active_usdt_set=None):
-    """Evaluate long entry conditions on closed candle `today`."""
+BASKET_SIZE = 3  # Equal-weight basket of up to 3 eligible altcoins (Short-only, no Skewness)
+
+
+def evaluate_short_entries(indicators, today_idx, alt_btc_cols, active_usdt_set=None, max_picks=BASKET_SIZE, held_symbols=None):
+    """Evaluate Short-only entry conditions on closed candle `today` (no Skewness filter). Returns up to `max_picks` altcoins."""
     today = indicators["btc_ret_5d"].index[today_idx]
+    held = set(held_symbols or ())
 
     btc_ret = indicators["btc_ret_5d"].iloc[today_idx]
     btc_med = indicators["btc_median"].iloc[today_idx]
     btc_std_val = indicators["btc_std"].iloc[today_idx]
-    btc_skew = indicators["btc_skew"].iloc[today_idx]
 
-    if pd.isna(btc_ret) or pd.isna(btc_med) or pd.isna(btc_std_val) or pd.isna(btc_skew):
-        return None
-
-    if btc_skew <= 0.15:
-        logger.info(f"[BTC] Conditions Long ignorées : Skewness ({btc_skew:.2f}) <= 0.15.")
-        return None
+    if pd.isna(btc_ret) or pd.isna(btc_med) or pd.isna(btc_std_val):
+        return []
 
     if "btc_vol_confirm" in indicators:
         vol_ok = indicators["btc_vol_confirm"].iloc[today_idx]
         if pd.notna(vol_ok) and not bool(vol_ok):
-            logger.info("[BTC] Conditions Long ignorées : Volume BTC insuffisant.")
-            return None
-
-    if btc_ret <= (btc_med + 0.5 * btc_std_val):
-        return None
-
-    if not bool(indicators["btc_above_sma_2d"].iloc[today_idx]):
-        return None
-
-    filtered_alts = []
-    for alt_btc_sym in alt_btc_cols:
-        if not alt_btc_sym.endswith("BTC"):
-            continue
-        usdt_sym = alt_btc_sym[:-3] + "USDT"
-        if active_usdt_set is not None and usdt_sym not in active_usdt_set:
-            continue
-        if not _is_fresh_symbol(indicators, today, usdt_sym, alt_btc_sym):
-            continue
-        if alt_btc_sym in indicators["alt_btc_above_sma_2d"].columns:
-            if bool(indicators["alt_btc_above_sma_2d"].at[today, alt_btc_sym]):
-                if usdt_sym in indicators["ret_3d"].columns:
-                    filtered_alts.append(usdt_sym)
-
-    if not filtered_alts:
-        print("   🟢 LONG: BTC conditions met ✅ but NO active altcoin passes ALT/BTC > SMA (2d)")
-        return None
-
-    ret_3d_today = indicators["ret_3d"].loc[today, filtered_alts].dropna()
-    if ret_3d_today.empty:
-        return None
-
-    ret_sorted = ret_3d_today.sort_values(ascending=False)
-    print(f"   🟢 LONG BASKET — {len(ret_sorted)} active altcoins pass ALT/BTC > SMA (2d):")
-    for sym, ret in ret_sorted.items():
-        print(f"      {'→' if sym == ret_sorted.index[0] else ' '} {sym:<12s}  3D ret: {ret:+.2%}")
-
-    best_alt = ret_sorted.index[0]
-    return {"symbol": best_alt, "side": "long", "ret_3d": float(ret_sorted.iloc[0])}
-
-
-def evaluate_short_entry(indicators, today_idx, alt_btc_cols, active_usdt_set=None):
-    """Evaluate short entry conditions on closed candle `today`."""
-    today = indicators["btc_ret_5d"].index[today_idx]
-
-    btc_ret = indicators["btc_ret_5d"].iloc[today_idx]
-    btc_med = indicators["btc_median"].iloc[today_idx]
-    btc_std_val = indicators["btc_std"].iloc[today_idx]
-    btc_skew = indicators["btc_skew"].iloc[today_idx]
-
-    if pd.isna(btc_ret) or pd.isna(btc_med) or pd.isna(btc_std_val) or pd.isna(btc_skew):
-        return None
-
-    if btc_skew >= -0.15:
-        logger.info(f"[BTC] Conditions Short ignorées : Skewness ({btc_skew:.2f}) >= -0.15.")
-        return None
-
-    if "btc_vol_confirm" in indicators:
-        vol_ok = indicators["btc_vol_confirm"].iloc[today_idx]
-        if pd.notna(vol_ok) and not bool(vol_ok):
-            logger.info("[BTC] Conditions Short ignorées : Volume BTC insuffisant.")
-            return None
+            logger.info("[BTC] Conditions Short ignorees : Volume BTC insuffisant.")
+            return []
 
     if btc_ret >= (btc_med - 0.5 * btc_std_val):
-        return None
+        return []
 
     if not bool(indicators["btc_below_sma_2d"].iloc[today_idx]):
-        return None
+        return []
 
     filtered_alts = []
     for alt_btc_sym in alt_btc_cols:
         if not alt_btc_sym.endswith("BTC"):
             continue
         usdt_sym = alt_btc_sym[:-3] + "USDT"
+        if usdt_sym in held:
+            continue
         if active_usdt_set is not None and usdt_sym not in active_usdt_set:
             continue
         if not _is_fresh_symbol(indicators, today, usdt_sym, alt_btc_sym):
@@ -269,27 +211,36 @@ def evaluate_short_entry(indicators, today_idx, alt_btc_cols, active_usdt_set=No
                     filtered_alts.append(usdt_sym)
 
     if not filtered_alts:
-        print("   🔴 SHORT: BTC conditions met ✅ but NO active altcoin passes ALT/BTC < SMA (2d)")
-        return None
+        print("   SHORT: BTC conditions met, but NO active altcoin passes ALT/BTC < SMA (2d)")
+        return []
 
     ret_3d_today = indicators["ret_3d"].loc[today, filtered_alts].dropna()
     if ret_3d_today.empty:
-        return None
+        return []
 
     ret_sorted = ret_3d_today.sort_values(ascending=True)
-    print(f"   🔴 SHORT BASKET — {len(ret_sorted)} active altcoins pass ALT/BTC < SMA (2d):")
-    for sym, ret in ret_sorted.items():
-        print(f"      {'→' if sym == ret_sorted.index[0] else ' '} {sym:<12s}  3D ret: {ret:+.2%}")
+    selected = ret_sorted.head(max(1, int(max_picks)))
+    print(f"   SHORT BASKET - {len(ret_sorted)} eligible alts, selecting top {len(selected)}:")
+    for sym, ret in selected.items():
+        print(f"      -> {sym:<12s}  3D ret: {ret:+.2%}")
 
-    worst_alt = ret_sorted.index[0]
-    return {"symbol": worst_alt, "side": "short", "ret_3d": float(ret_sorted.iloc[0])}
+    return [
+        {"symbol": sym, "side": "short", "ret_3d": float(ret)}
+        for sym, ret in selected.items()
+    ]
 
 
-def generate_daily_signals(indicators, state=None):
+def evaluate_short_entry(indicators, today_idx, alt_btc_cols, active_usdt_set=None):
+    """Backward-compatible wrapper returning the top-1 Short candidate (or None)."""
+    picks = evaluate_short_entries(indicators, today_idx, alt_btc_cols, active_usdt_set=active_usdt_set, max_picks=1)
+    return picks[0] if picks else None
+
+
+def generate_daily_signals(indicators, state=None, basket_size=BASKET_SIZE):
     """
-    Evaluate signals on the latest CLOSED daily candle (`signal_candle_date = J-1`),
+    Evaluate Short-only signals on the latest CLOSED daily candle (`signal_candle_date = J-1`),
     observed when the DAG executes at `J 00:05 UTC`.
-    Position sizing: 100% of available cash on 1 single position (no Kelly, no automatic BTC hedge).
+    Position sizing: equal-weight across up to `basket_size` (3) eligible altcoins (no Skewness, no Kelly, no auto-hedge).
     """
     if state is None:
         state = load_state()
@@ -306,7 +257,7 @@ def generate_daily_signals(indicators, state=None):
         "date": signal_candle_str,
         "signal_candle_date": signal_candle_str,
         "decision_timestamp_utc": decision_utc_str,
-        "sizing_mode": "100pct_single_slot_no_kelly",
+        "sizing_mode": f"equal_weight_basket_{basket_size}_short_only_no_skew_no_kelly",
         "exits": [],
         "entries": [],
         "btc_close": float(indicators["btc_close"].iloc[today_idx]) if pd.notna(indicators["btc_close"].iloc[today_idx]) else None,
@@ -314,7 +265,7 @@ def generate_daily_signals(indicators, state=None):
         "btc_ret_5d": float(indicators["btc_ret_5d"].iloc[today_idx]) if pd.notna(indicators["btc_ret_5d"].iloc[today_idx]) else None,
     }
 
-    # STEP 1: Exits
+    # STEP 1: Exits (per open position)
     exit_signals = evaluate_exits(state, indicators, today_idx)
     for ex in exit_signals:
         matched_pos = next(
@@ -351,9 +302,9 @@ def generate_daily_signals(indicators, state=None):
             ex["exit_value"] = round(exit_value, 4)
 
             print(
-                f"   💰 EXIT {ex['side'].upper()} {symbol}: "
+                f"   EXIT {ex['side'].upper()} {symbol}: "
                 f"entry=${entry_price:.4f} exit=${exit_price:.4f} "
-                f"qty={qty:.2f} PnL=${trade_pnl:+.2f} → cash back: ${exit_value:.2f}"
+                f"qty={qty:.2f} PnL=${trade_pnl:+.2f} -> cash back: ${exit_value:.2f}"
             )
 
         report["exits"].append(ex)
@@ -363,38 +314,40 @@ def generate_daily_signals(indicators, state=None):
         streak_key = f"{ex['symbol']}_{ex['side']}"
         state["underperf_streaks"].pop(streak_key, None)
 
-    # STEP 2: Entries (1 single position max, 100% capital allocation)
-    if len(state["positions"]) == 0:
-        long_signal = evaluate_long_entry(indicators, today_idx, alt_btc_cols, active_usdt_set=active_usdt_set)
-        short_signal = evaluate_short_entry(indicators, today_idx, alt_btc_cols, active_usdt_set=active_usdt_set)
-        signal = long_signal if long_signal else short_signal
+    # STEP 2: Short-Only Entries (fill free slots up to basket_size, equal-weight allocation)
+    free_slots = max(0, int(basket_size) - len(state["positions"]))
+    if free_slots > 0 and state["cash"] > 1.0:
+        held_syms = [p["symbol"] for p in state["positions"]]
+        picks = evaluate_short_entries(
+            indicators,
+            today_idx,
+            alt_btc_cols,
+            active_usdt_set=active_usdt_set,
+            max_picks=free_slots,
+            held_symbols=held_syms,
+        )
+        if picks:
+            size_per_slot = state["cash"] / float(free_slots)
+            for signal in picks:
+                entry_price = float(indicators["alt_usdt_closes"].at[today, signal["symbol"]])
+                qty = size_per_slot / entry_price if entry_price > 0 else 0
 
-        if signal:
-            entry_price = float(indicators["alt_usdt_closes"].at[today, signal["symbol"]])
-            size_cash = state["cash"]
-            qty = size_cash / entry_price if entry_price > 0 else 0
+                signal["entry_price"] = entry_price
+                signal["price_reference"] = f"closed_candle_{signal_candle_str}_23h59_utc"
+                signal["qty"] = qty
+                signal["entry_date"] = signal_candle_str
+                signal["size_cash"] = size_per_slot
+                report["entries"].append(signal)
 
-            signal["entry_price"] = entry_price
-            signal["price_reference"] = f"closed_candle_{signal_candle_str}_23h59_utc"
-            signal["qty"] = qty
-            signal["entry_date"] = signal_candle_str
-            signal["size_cash"] = size_cash
-            report["entries"].append(signal)
-
-            new_pos = {
-                "symbol": signal["symbol"],
-                "side": signal["side"],
-                "entry_price": entry_price,
-                "qty": qty,
-                "entry_date": signal_candle_str,
-            }
-            if signal["side"] == "long":
-                new_pos["peak"] = entry_price
-            else:
-                new_pos["trough"] = entry_price
-
-            state["positions"].append(new_pos)
-            state["cash"] -= size_cash
+                state["positions"].append({
+                    "symbol": signal["symbol"],
+                    "side": "short",
+                    "entry_price": entry_price,
+                    "qty": qty,
+                    "entry_date": signal_candle_str,
+                    "trough": entry_price,
+                })
+                state["cash"] -= size_per_slot
 
     signals_dir = _get_signals_dir()
     signal_path = os.path.join(signals_dir, f"{signal_candle_str}.json")

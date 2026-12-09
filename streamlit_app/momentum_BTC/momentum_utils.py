@@ -145,20 +145,22 @@ def run_momentum_backtest(
     fees_bps=6,
     slippage_bps=10,
     daily_universe_dict=None,
-    skew_thresh=0.15,
-    use_skew_filter=True,
+    skew_thresh=None,
+    use_skew_filter=False,
     std_mult=0.5,
     atr_mult=2.0,
     streak_limit=3,
     use_vol_filter=True,
     archived_only=False,
     top_n=20,
+    basket_size=3,
+    allow_long=False,
+    allow_short=True,
     data_root=None,
 ):
     """
-    Execute the corrected Crypto Momentum Strategy (1 position max, 100% capital) via `event_study`,
-    returning `(pf_like_result_dict_or_vbt, study_bundle)`.
-    Maintains compatibility with VectorBT `.stats()` / `.value()` when trades exist.
+    Execute the Short-only Crypto Momentum Strategy (equal-weight basket of up to `basket_size`
+    eligible altcoins, no Skewness by default, no Kelly, no auto-hedge) via `event_study`.
     """
     from event_study import StrategyConfig, load_market_panel, run_event_and_portfolio_study
 
@@ -170,6 +172,9 @@ def run_momentum_backtest(
         start_date=start_date,
         top_n=top_n,
         archived_only=archived_only,
+        allow_long=bool(allow_long),
+        allow_short=bool(allow_short),
+        basket_size=int(basket_size),
         use_skew_filter=bool(use_skew_filter and skew_thresh is not None),
         skew_thresh=float(skew_thresh) if skew_thresh is not None else 0.0,
         use_vol_filter=bool(use_vol_filter),
@@ -239,11 +244,14 @@ def run_grid_search_simulation(
     start_date="2025-01-01",
     sma_periods=(20, 30, 50, 80, 120),
     roll_lookbacks=(30, 60, 120, 180, 240),
-    skew_threshs=(None, 0.0, 0.15),
-    std_mults=(0.3, 0.5),
+    skew_threshs=(None,),
+    std_mults=(0.3, 0.5, 0.8),
     atr_mults=(2.0, 3.0),
     streak_limits=(3,),
     vol_filters=(True, False),
+    basket_sizes=(3,),
+    allow_long=False,
+    allow_short=True,
     fees_bps=6,
     slippage_bps=10,
     daily_universe_dict=None,
@@ -252,9 +260,8 @@ def run_grid_search_simulation(
     data_root=None,
 ):
     """
-    Run the corrected grid search ensuring ALL parameter combinations (e.g. SMA 20 and SMA 120)
-    are evaluated over the EXACT SAME date range (warmup pre-loaded before `start_date`).
-    `skew_thresh=None` genuinely disables the skewness filter (`use_skew_filter=False`).
+    Run the Short-only multi-parameter grid search ensuring ALL parameter combinations
+    (e.g. SMA 20 and SMA 120) are evaluated over the EXACT SAME date range (warmup pre-loaded).
     """
     from event_study import (
         StrategyConfig,
@@ -267,11 +274,10 @@ def run_grid_search_simulation(
     if daily_universe_dict is not None:
         panel.daily_universe = daily_universe_dict
 
-    # Build all configs first to find the global maximum warmup across the ENTIRE grid!
     grid_configs = []
     max_warmup = 0
-    for sma, lb, sk, stm, atm, lim, vflt in itertools.product(
-        sma_periods, roll_lookbacks, skew_threshs, std_mults, atr_mults, streak_limits, vol_filters
+    for sma, lb, sk, stm, atm, lim, vflt, bsz in itertools.product(
+        sma_periods, roll_lookbacks, skew_threshs, std_mults, atr_mults, streak_limits, vol_filters, basket_sizes
     ):
         use_sk = sk is not None and str(sk).upper() != "OFF"
         sk_val = float(sk) if use_sk else 0.0
@@ -279,6 +285,9 @@ def run_grid_search_simulation(
             start_date=start_date,
             top_n=top_n,
             archived_only=archived_only,
+            allow_long=bool(allow_long),
+            allow_short=bool(allow_short),
+            basket_size=int(bsz),
             use_skew_filter=use_sk,
             skew_thresh=sk_val,
             use_vol_filter=bool(vflt),
@@ -291,7 +300,7 @@ def run_grid_search_simulation(
             slippage_bps=float(slippage_bps),
         )
         max_warmup = max(max_warmup, cfg.max_warmup_bars())
-        grid_configs.append((sma, lb, sk, use_sk, stm, atm, lim, vflt, cfg))
+        grid_configs.append((sma, lb, sk, use_sk, stm, atm, lim, vflt, bsz, cfg))
 
     common_eval_dates, eff_start, _ = resolve_common_eval_dates(
         panel, start_date=start_date, required_warmup_bars=max_warmup
@@ -302,7 +311,7 @@ def run_grid_search_simulation(
     best_sharpe = -1e9
     best_params = None
 
-    for sma, lb, sk, use_sk, stm, atm, lim, vflt, cfg in grid_configs:
+    for sma, lb, sk, use_sk, stm, atm, lim, vflt, bsz, cfg in grid_configs:
         study = run_event_and_portfolio_study(
             panel, cfg, forced_eval_dates=common_eval_dates, compute_ci=False
         )
@@ -322,17 +331,17 @@ def run_grid_search_simulation(
         if n_trades > 0 and sharpe > best_sharpe:
             best_sharpe = sharpe
             best_pf = _PortfolioAdapter(study)
-            best_params = (sma, lb, sk if use_sk else "OFF", stm, atm, lim, vflt)
+            best_params = (sma, lb, sk if use_sk else "OFF", stm, atm, lim, vflt, bsz)
 
         results.append({
             "SMA": int(sma),
             "Lookback": int(lb),
             "Skew": "OFF" if not use_sk else float(sk),
-            "UseSkew": bool(use_sk),
             "StdMult": float(stm),
             "ATR": float(atm),
             "Streak": int(lim),
             "VolFilter": bool(vflt),
+            "Basket": int(bsz),
             "Trades": int(n_trades),
             "Events": int(n_events),
             "Event Median 5d (%)": round(ev_med_5d, 2),

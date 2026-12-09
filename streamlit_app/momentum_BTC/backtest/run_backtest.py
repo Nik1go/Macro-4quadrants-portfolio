@@ -69,17 +69,20 @@ def run_offline_backtest(
             daily_universe_dict = json.load(f)
         print(f"Loaded daily_universe.json snapshots: {len(daily_universe_dict)} archived days.")
 
-    # 1. Grid Search (common evaluation dates across all SMA & Lookback pairs)
+    # 1. Full Multi-Parameter Grid Search (Short-only, No Skew, Basket 3 & 1 for comparison, common evaluation dates)
     results_df, best_params, pf, btc_close = mu.run_grid_search_simulation(
         symbols=top_symbols,
         start_date=start_date,
         sma_periods=[20, 30, 50, 80, 120],
         roll_lookbacks=[30, 60, 120, 180, 240],
-        skew_threshs=[None, 0.0, 0.15],
+        skew_threshs=[None],
         std_mults=[0.3, 0.5, 0.8],
         atr_mults=[2.0, 3.0],
-        streak_limits=[3],
+        streak_limits=[2, 3],
         vol_filters=[True, False],
+        basket_sizes=[3],
+        allow_long=False,
+        allow_short=True,
         fees_bps=6,
         slippage_bps=10,
         daily_universe_dict=daily_universe_dict,
@@ -93,16 +96,19 @@ def run_offline_backtest(
         results_df.to_csv(grid_path, index=False)
         print(f"Saved: {grid_path} ({len(results_df)} combinations on identical dates)")
 
-    # 2. Run Baseline Event Study & Filter Ablation
+    # 2. Run Baseline Short-Only 3-Crypto Basket Event Study & Filter Ablation
     panel = load_market_panel(data_root=data_root, symbols=top_symbols)
     base_cfg = StrategyConfig(
         start_date=start_date,
         top_n=top_n,
         archived_only=archived_only,
+        allow_long=False,
+        allow_short=True,
+        basket_size=3,
         sma_period=int(best_params[0]) if best_params else 50,
         roll_lookback=int(best_params[1]) if best_params else 120,
-        use_skew_filter=(best_params[2] != "OFF") if best_params else True,
-        skew_thresh=float(best_params[2]) if (best_params and best_params[2] != "OFF") else 0.15,
+        use_skew_filter=False,
+        skew_thresh=0.0,
         std_mult=float(best_params[3]) if best_params else 0.5,
         atr_mult=float(best_params[4]) if best_params else 2.0,
         streak_limit=int(best_params[5]) if best_params else 3,
@@ -126,10 +132,13 @@ def run_offline_backtest(
 
     pstats = study["portfolio_stats"]
     summary_payload = {
+        "strategy_mode": "short_only_basket_3_no_skew",
+        "basket_size": 3,
         "best_sma": int(base_cfg.sma_period),
         "best_lookback": int(base_cfg.roll_lookback),
-        "best_skew": "OFF" if not base_cfg.use_skew_filter else base_cfg.skew_thresh,
         "best_std_mult": base_cfg.std_mult,
+        "best_atr_mult": base_cfg.atr_mult,
+        "best_streak_limit": base_cfg.streak_limit,
         "best_vol_filter": base_cfg.use_vol_filter,
         "start_date": start_date,
         "effective_eval_start": study["universe_quality"].get("effective_eval_start", start_date),
