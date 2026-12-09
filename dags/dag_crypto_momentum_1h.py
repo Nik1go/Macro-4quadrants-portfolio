@@ -1,9 +1,11 @@
 """
-Airflow DAG: Crypto Momentum 1H Intraday Pipeline
+Airflow DAG: Crypto Momentum 1H Intraday, Live 1H Stops & Futures Data Pipeline
 
-Orchestrates the hourly (1H) closed-candle collection and daily 1H VAR/SVAR & impulse refresh:
-1. fetch_1h_data       - Incrementally fetch strictly CLOSED 1H klines (Parquet, 6h overlap, resumable)
-2. refresh_1h_research - Refresh 1H VAR/SVAR & intraday BTC impulse study (once daily at 00:05 UTC or if missing)
+Orchestrates every hour at XX:05 UTC:
+1. fetch_1h_data                 - Fetch strictly CLOSED 1H klines (Parquet, 6h overlap, resumable)
+2. check_1h_live_stops           - Evaluate exact 1H ATR trailing stops on open positions in state.json
+3. fetch_futures_funding_sentiment - Update Binance Futures 8h Funding Rate & archive 1H Open Interest + Whale/Retail L/S ratios
+4. refresh_1h_research           - Refresh 1H VAR/SVAR & intraday impulse study (once daily at 00:05 UTC or if missing)
 
 Schedule: Hourly at XX:05 UTC (5 * * * *)
 Trigger:  airflow dags trigger dag_crypto_momentum_1h
@@ -62,8 +64,38 @@ def task_fetch_1h_data(**kwargs):
     return res.get("target_closed_hour")
 
 
+def task_check_1h_live_stops(**kwargs):
+    """Task 2: Monitor exact 1H ATR trailing stops on any open positions in data/crypto/state.json."""
+    from signals.generate_signals import evaluate_1h_intraday_stops
+
+    print("=" * 60)
+    print("TASK 2 (1H): Checking intraday 1H ATR trailing stops on open positions...")
+    print("=" * 60)
+
+    res = evaluate_1h_intraday_stops(atr_period=14, atr_mult=2.0)
+    print(f"1H Live Stop Check: checked={res.get('checked', 0)} positions, triggered={len(res.get('triggered', []))}")
+    return len(res.get("triggered", []))
+
+
+def task_fetch_futures_funding_sentiment(**kwargs):
+    """Task 3: Update Binance Futures Funding Rate & archive 1H Open Interest + Whale/Retail L/S ratios."""
+    from futures_data_fetcher import run_futures_collection
+
+    print("=" * 60)
+    print("TASK 3 (Futures): Updating Funding Rates & Archiving OI / Whale-Retail L/S ratios...")
+    print("=" * 60)
+
+    summary = run_futures_collection(
+        mode="update",
+        start_date=START_DATE_1H,
+        include_sentiment=True,
+        sentiment_period="1h",
+    )
+    return f"funding={summary.get('funding_updated', 0)},sentiment={summary.get('sentiment_updated', 0)}"
+
+
 def task_refresh_1h_research(**kwargs):
-    """Task 2: Recompute 1H VAR/SVAR and intraday impulse study at 00:05 UTC (or if not yet generated)."""
+    """Task 4: Recompute 1H VAR/SVAR and intraday impulse study at 00:05 UTC (or if not yet generated)."""
     from lead_lag_var_1h import run_full_1h_research_suite
 
     summary_path = os.path.join(PROJECT_ROOT, "data", "crypto_1h", "research_1h", "var_svar_1h_summary.json")
@@ -73,7 +105,7 @@ def task_refresh_1h_research(**kwargs):
         return "skipped_intraday"
 
     print("=" * 60)
-    print("TASK 2 (1H): Running 1H VAR/SVAR and Intraday Impulse Event Study...")
+    print("TASK 4 (1H): Running 1H VAR/SVAR and Intraday Impulse Event Study...")
     print("=" * 60)
     payload = run_full_1h_research_suite(start_date=START_DATE_1H)
     return f"refreshed_{payload.get('n_hours_panel', 0)}_hours"
@@ -82,15 +114,25 @@ def task_refresh_1h_research(**kwargs):
 with DAG(
     dag_id="dag_crypto_momentum_1h",
     default_args=default_args,
-    description="Crypto Momentum 1H Closed-Candle Collector & Intraday VAR/SVAR Research",
+    description="Crypto Momentum 1H Collector, Intraday 1H ATR Stops, Futures Funding/OI Archiver & SVAR Research",
     schedule="5 * * * *",
     catchup=False,
     max_active_runs=1,
-    tags=["crypto", "momentum", "1h", "intraday"],
+    tags=["crypto", "momentum", "1h", "intraday", "futures"],
 ) as dag:
     fetch_1h = PythonOperator(
         task_id="fetch_1h_data",
         python_callable=task_fetch_1h_data,
+    )
+
+    check_stops_1h = PythonOperator(
+        task_id="check_1h_live_stops",
+        python_callable=task_check_1h_live_stops,
+    )
+
+    fetch_futures = PythonOperator(
+        task_id="fetch_futures_funding_sentiment",
+        python_callable=task_fetch_futures_funding_sentiment,
     )
 
     research_1h = PythonOperator(
@@ -98,4 +140,4 @@ with DAG(
         python_callable=task_refresh_1h_research,
     )
 
-    fetch_1h >> research_1h
+    fetch_1h >> check_stops_1h >> fetch_futures >> research_1h

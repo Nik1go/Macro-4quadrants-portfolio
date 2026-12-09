@@ -613,5 +613,262 @@ class TestHourlyPipelineAndSVAR(unittest.TestCase):
             self.assertLess(payload["basket_svar"]["granger_pvalue"], 0.01)
 
 
+class TestHourlyStopsFundingAndWalkForward(unittest.TestCase):
+    """Tests for exact 1H ATR stops, Futures Funding/OI archiver, Donchian/VolTarget & Walk-Forward."""
+
+    def test_exact_1h_intraday_stop_and_live_monitor(self):
+        import event_study as es
+        from signals.generate_signals import evaluate_1h_intraday_stops
+
+        with tempfile.TemporaryDirectory() as tmp:
+            crypto_dir = os.path.join(tmp, "crypto")
+            alt_u_daily = os.path.join(crypto_dir, "ALT_USDT")
+            alt_u_1h = os.path.join(tmp, "crypto_1h", "ALT_USDT")
+            os.makedirs(alt_u_daily, exist_ok=True)
+            os.makedirs(alt_u_1h, exist_ok=True)
+
+            # 20 daily bars with steady ATR ~ 4.0 (high-low = 4.0)
+            dates = pd.date_range("2025-05-01", periods=20, freq="D")
+            pd.DataFrame({
+                "date": dates,
+                "open": np.full(20, 100.0),
+                "high": np.full(20, 102.0),
+                "low": np.full(20, 98.0),
+                "close": np.full(20, 100.0),
+                "volume": np.full(20, 10000.0),
+            }).to_csv(os.path.join(alt_u_daily, "SOLUSDT.csv"), index=False)
+
+            # Day 2025-05-21 1H bars:
+            # 00:00 -> dips to 95 (trough updates to 95 -> stop_level becomes 95 + 2*4 = 103)
+            # 01:00 -> opens at 104 (gap-up above stop 103!) -> MUST fill at 104.0, NOT 103.0
+            # 02:00 -> crashes back to 90 (daily close would miss this stop!)
+            ts_1h = pd.date_range("2025-05-21 00:00:00", periods=4, freq="h")
+            pd.DataFrame({
+                "timestamp": ts_1h,
+                "open": [100.0, 104.0, 96.0, 92.0],
+                "high": [101.0, 105.0, 97.0, 93.0],
+                "low": [95.0, 96.0, 90.0, 90.0],
+                "close": [96.0, 97.0, 92.0, 91.0],
+                "volume": [1000.0] * 4,
+                "quote_volume": [100000.0] * 4,
+            }).to_parquet(os.path.join(alt_u_1h, "SOLUSDT.parquet"), index=False)
+
+            # 1) Test backtest engine 1H replay helper directly
+            panel = es.MarketPanel(
+                dates=dates,
+                usdt_open=pd.DataFrame(),
+                usdt_high=pd.DataFrame(),
+                usdt_low=pd.DataFrame(),
+                usdt_close=pd.DataFrame(),
+                usdt_quote_vol=pd.DataFrame(),
+                fresh_usdt=pd.DataFrame(),
+                alt_btc_close=pd.DataFrame(),
+                fresh_btc=pd.DataFrame(),
+                daily_universe={},
+                hourly_data_dir=alt_u_1h,
+            )
+            pos = {"symbol": "SOLUSDT", "side": "short", "trough": 100.0}
+            fill_px = es._check_intraday_1h_atr_stop(panel, pos, pd.Timestamp("2025-05-21"), atr_val=4.0, atr_mult=2.0)
+            self.assertEqual(fill_px, 104.0)
+            self.assertEqual(pos["trough"], 95.0)
+
+            # 2) Test live 1H stop monitor mutating state.json & writing jsonl
+            state = {
+                "positions": [{
+                    "symbol": "SOLUSDT",
+                    "side": "short",
+                    "entry_price": 100.0,
+                    "qty": 10.0,
+                    "entry_date": "2025-05-20",
+                    "trough": 100.0,
+                }],
+                "cash": 9000.0,
+                "initial_cash": 10000.0,
+                "realized_pnl": 0.0,
+                "underperf_streaks": {"SOLUSDT_short": 1},
+            }
+            with open(os.path.join(crypto_dir, "state.json"), "w", encoding="utf-8") as f:
+                json.dump(state, f)
+
+            res = evaluate_1h_intraday_stops(
+                crypto_dir=crypto_dir, hourly_usdt_dir=alt_u_1h, atr_period=14, atr_mult=2.0
+            )
+            self.assertEqual(len(res["triggered"]), 1)
+            self.assertEqual(res["triggered"][0]["exit_price"], 104.0)
+            self.assertAlmostEqual(res["triggered"][0]["trade_pnl"], -40.0, places=4)
+
+            with open(os.path.join(crypto_dir, "state.json"), "r", encoding="utf-8") as f:
+                updated_state = json.load(f)
+            self.assertEqual(len(updated_state["positions"]), 0)
+            self.assertAlmostEqual(updated_state["realized_pnl"], -40.0, places=4)
+            self.assertTrue(os.path.exists(os.path.join(crypto_dir, "signals", "intraday_1h_stops.jsonl")))
+
+    def test_funding_pnl_filter_donchian_and_vol_targeting(self):
+        import event_study as es
+
+        # Synthetic 140-day downtrend so Donchian breakdown & Short signals trigger cleanly
+        dates = pd.date_range("2025-01-01", periods=140, freq="D")
+        btc_c = np.concatenate([
+            np.linspace(100000, 105000, 90),
+            np.linspace(104000, 60000, 50),
+        ])
+        alt_a = np.concatenate([
+            np.linspace(100, 105, 90),
+            np.linspace(102, 35, 50),
+        ])
+        alt_b = np.concatenate([
+            np.linspace(50, 52, 90),
+            np.linspace(50, 15, 50),
+        ])
+
+        usdt_close = pd.DataFrame({"BTCUSDT": btc_c, "AAAUSDT": alt_a, "BBBUSDT": alt_b}, index=dates)
+        usdt_open = usdt_close.shift(1).bfill()
+        usdt_high = np.maximum(usdt_open, usdt_close) * 1.002
+        usdt_low = np.minimum(usdt_open, usdt_close) * 0.998
+        usdt_qvol = pd.DataFrame({"BTCUSDT": 1e9, "AAAUSDT": 5e7, "BBBUSDT": 4e7}, index=dates)
+        fresh_u = pd.DataFrame(True, index=dates, columns=usdt_close.columns)
+        alt_btc = pd.DataFrame({"AAABTC": alt_a / btc_c, "BBBBTC": alt_b / btc_c}, index=dates)
+        fresh_b = pd.DataFrame(True, index=dates, columns=alt_btc.columns)
+
+        # Extreme negative funding on AAAUSDT (-0.3% / day = -109.5% annualized -> shorts bleed & filter blocks it)
+        # Positive funding on BBBUSDT (+0.1% / day = +36.5% annualized -> shorts RECEIVE funding!)
+        funding_daily = pd.DataFrame(
+            {"BTCUSDT": 0.0001, "AAAUSDT": -0.003, "BBBUSDT": 0.001},
+            index=dates,
+        )
+
+        panel = es.MarketPanel(
+            dates=dates,
+            usdt_open=usdt_open,
+            usdt_high=usdt_high,
+            usdt_low=usdt_low,
+            usdt_close=usdt_close,
+            usdt_quote_vol=usdt_qvol,
+            fresh_usdt=fresh_u,
+            alt_btc_close=alt_btc,
+            fresh_btc=fresh_b,
+            daily_universe={},
+            funding_daily=funding_daily,
+        )
+
+        # 1) Donchian breakdown with Funding Filter ON must block AAAUSDT (crowded negative funding)
+        cfg_filt = es.StrategyConfig(
+            start_date="2025-04-05",
+            entry_mode="donchian",
+            donchian_window=15,
+            sma_period=20,
+            roll_lookback=30,
+            skew_window=30,
+            use_vol_filter=False,
+            use_funding_pnl=True,
+            use_funding_filter=True,
+            min_short_funding_3d_ann=-0.20,
+            use_hourly_stops=False,
+            basket_size=2,
+        )
+        res_filt = es.run_event_and_portfolio_study(panel, cfg_filt, compute_ci=False)
+        self.assertGreater(len(res_filt["trades_df"]), 0)
+        self.assertNotIn("AAAUSDT", set(res_filt["trades_df"]["symbol"]))
+        # Shorts on BBBUSDT receive positive funding
+        self.assertGreater(float(res_filt["trades_df"]["funding_pnl_usd"].sum()), 0.0)
+
+        # 2) Volatility Targeting scales notional down vs identical equal-weight config when asset vol > target_ann_vol
+        rng_v = np.random.default_rng(7)
+        noise = rng_v.normal(0.0, 0.04, size=140)
+        alt_b_vol = alt_b * np.exp(noise)
+        panel_v = es.MarketPanel(
+            dates=dates,
+            usdt_open=pd.DataFrame({"BTCUSDT": usdt_open["BTCUSDT"], "AAAUSDT": usdt_open["AAAUSDT"], "BBBUSDT": pd.Series(alt_b_vol, index=dates).shift(1).bfill()}, index=dates),
+            usdt_high=pd.DataFrame({"BTCUSDT": usdt_high["BTCUSDT"], "AAAUSDT": usdt_high["AAAUSDT"], "BBBUSDT": alt_b_vol * 1.01}, index=dates),
+            usdt_low=pd.DataFrame({"BTCUSDT": usdt_low["BTCUSDT"], "AAAUSDT": usdt_low["AAAUSDT"], "BBBUSDT": alt_b_vol * 0.99}, index=dates),
+            usdt_close=pd.DataFrame({"BTCUSDT": btc_c, "AAAUSDT": alt_a, "BBBUSDT": alt_b_vol}, index=dates),
+            usdt_quote_vol=usdt_qvol,
+            fresh_usdt=fresh_u,
+            alt_btc_close=pd.DataFrame({"AAABTC": alt_a / btc_c, "BBBBTC": alt_b_vol / btc_c}, index=dates),
+            fresh_btc=fresh_b,
+            daily_universe={},
+            funding_daily=funding_daily,
+        )
+        cfg_ew = es.StrategyConfig(
+            start_date="2025-04-05",
+            entry_mode="donchian",
+            donchian_window=15,
+            sma_period=20,
+            roll_lookback=30,
+            skew_window=30,
+            use_vol_filter=False,
+            use_vol_targeting=False,
+            use_funding_filter=True,
+            use_hourly_stops=False,
+            basket_size=2,
+        )
+        cfg_vt = es.StrategyConfig(
+            start_date="2025-04-05",
+            entry_mode="donchian",
+            donchian_window=15,
+            sma_period=20,
+            roll_lookback=30,
+            skew_window=30,
+            use_vol_filter=False,
+            use_vol_targeting=True,
+            target_ann_vol=0.10,
+            use_funding_filter=True,
+            use_hourly_stops=False,
+            basket_size=2,
+        )
+        res_ew = es.run_event_and_portfolio_study(panel_v, cfg_ew, compute_ci=False)
+        res_vt = es.run_event_and_portfolio_study(panel_v, cfg_vt, compute_ci=False)
+        self.assertGreater(len(res_vt["trades_df"]), 0)
+        self.assertLess(
+            float(res_vt["trades_df"]["notional_usd"].iloc[0]),
+            float(res_ew["trades_df"]["notional_usd"].iloc[0]),
+        )
+
+    def test_futures_archiver_preserves_history_beyond_30d(self):
+        import futures_data_fetcher as fdf
+
+        with tempfile.TemporaryDirectory() as tmp:
+            _, _, sent_dir = fdf._get_futures_dirs(tmp)
+            sent_path = os.path.join(sent_dir, "BTCUSDT.parquet")
+            # Pre-seed an old 60-day-ago archived sentiment row
+            old_df = pd.DataFrame([{
+                "timestamp": pd.Timestamp("2025-01-01 00:00:00"),
+                "open_interest": 50000.0,
+                "open_interest_usd": 4.5e9,
+                "top_trader_account_ls_ratio": 1.4,
+                "top_trader_position_ls_ratio": 1.6,
+                "global_account_ls_ratio": 1.8,
+            }])
+            fdf._merge_and_save_parquet(old_df, sent_path, fdf.SENTIMENT_COLS)
+
+            # Merge a newer row (simulating Binance rolling 30d window that no longer has Jan 1)
+            new_df = pd.DataFrame([{
+                "timestamp": pd.Timestamp("2025-03-01 00:00:00"),
+                "open_interest": 60000.0,
+                "open_interest_usd": 5.1e9,
+                "top_trader_account_ls_ratio": 1.2,
+                "top_trader_position_ls_ratio": 1.3,
+                "global_account_ls_ratio": 1.5,
+            }])
+            n_rows, mn, mx = fdf._merge_and_save_parquet(new_df, sent_path, fdf.SENTIMENT_COLS)
+            self.assertEqual(n_rows, 2)
+            self.assertIn("2025-01-01", mn)
+            self.assertIn("2025-03-01", mx)
+
+            audit = fdf.audit_futures_datasets(tmp)
+            self.assertEqual(audit["sentiment_files"], 1)
+            self.assertEqual(audit["sentiment_duplicates"], 0)
+
+    def test_deflated_sharpe_ratio_penalizes_multiple_testing(self):
+        import research_walkforward as rwf
+
+        rng = np.random.default_rng(123)
+        rets = pd.Series(rng.normal(0.0012, 0.015, size=250))
+        dsr_1 = rwf.compute_deflated_sharpe_ratio(rets, n_trials=1)
+        dsr_100 = rwf.compute_deflated_sharpe_ratio(rets, n_trials=100)
+        self.assertGreater(dsr_1["dsr_probability"], dsr_100["dsr_probability"])
+        self.assertGreater(dsr_100["expected_max_noise_sharpe"], 0.0)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -58,6 +58,8 @@ class StrategyConfig:
     use_alt_ranking: bool = True
 
     # Entry window & threshold parameters
+    entry_mode: str = "impulse"  # "impulse" (5D move + SMA), "donchian" (N-day channel breakout), "dual_sma"
+    donchian_window: int = 20
     sma_period: int = 50
     alt_btc_sma_period: Optional[int] = None  # Defaults to sma_period if None
     roll_lookback: int = 120
@@ -70,8 +72,9 @@ class StrategyConfig:
     alt_btc_confirm_days: int = 2
     alt_rank_window: int = 3
 
-    # Exit parameters (for single-slot portfolio simulation)
+    # Exit parameters (multi-slot portfolio simulation)
     use_atr_stop: bool = True
+    use_hourly_stops: bool = True  # Replay exact 1H bars chronologically when data/crypto_1h exists
     atr_period: int = 14
     atr_mult: float = 2.0
     use_basket_stop: bool = True
@@ -79,11 +82,20 @@ class StrategyConfig:
     use_btc_trend_exit: bool = True
     btc_exit_confirm_days: int = 2
 
+    # Position sizing & Funding Rate integration
+    use_vol_targeting: bool = False
+    target_ann_vol: float = 0.25
+    vol_target_window: int = 20
+    use_funding_pnl: bool = True
+    use_funding_filter: bool = False
+    min_short_funding_3d_ann: float = -0.20  # Skip Short if 3d annualized funding < -20% (crowded short / bleed)
+
     # Costs & 00:05 UTC execution price convention
     fees_bps: float = 6.0
     slippage_bps: float = 10.0
     exec_delay_mode: str = "diffusive_5m"  # "diffusive_5m", "fixed_delay_bps", "open_00h00"
     delay_bps: float = 5.0
+    hourly_data_root: Optional[str] = None
 
     def effective_alt_btc_sma(self) -> int:
         return int(self.alt_btc_sma_period if self.alt_btc_sma_period is not None else self.sma_period)
@@ -96,11 +108,11 @@ class StrategyConfig:
 
     def max_warmup_bars(self) -> int:
         """Minimum historical bars needed before `start_date` to initialize all windows."""
-        w_sma = max(int(self.sma_period), self.effective_alt_btc_sma()) + max(
+        w_sma = max(int(self.sma_period), self.effective_alt_btc_sma(), int(self.donchian_window)) + max(
             self.effective_btc_confirm(), self.effective_alt_btc_confirm(), int(self.btc_exit_confirm_days)
         )
         w_roll = int(self.btc_ret_window) + max(int(self.roll_lookback), int(self.skew_window))
-        w_vol = max(30, int(self.vol_window))
+        w_vol = max(30, int(self.vol_window), int(self.vol_target_window))
         w_atr = int(self.atr_period) + 5
         return max(w_sma, w_roll, w_vol, w_atr, int(self.alt_rank_window) + 5) + 5
 
@@ -117,6 +129,8 @@ class MarketPanel:
     alt_btc_close: pd.DataFrame
     fresh_btc: pd.DataFrame
     daily_universe: Dict[str, dict]
+    funding_daily: Optional[pd.DataFrame] = None
+    hourly_data_dir: Optional[str] = None
 
 
 def load_market_panel(data_root: Optional[str] = None, symbols: Optional[List[str]] = None) -> MarketPanel:
@@ -218,6 +232,15 @@ def load_market_panel(data_root: Optional[str] = None, symbols: Optional[List[st
     alt_btc_close = pd.DataFrame(btc_closes_dict).reindex(btc_index)
     fresh_btc = pd.DataFrame(fresh_b).reindex(btc_index).astype("boolean").fillna(False).astype(bool)
 
+    # Auto-detect optional daily funding rates & 1H parquet directory alongside data/crypto
+    data_parent = os.path.dirname(crypto_dir)
+    hourly_usdt_dir = os.path.join(data_parent, "crypto_1h", "ALT_USDT")
+    if not os.path.isdir(hourly_usdt_dir):
+        hourly_usdt_dir = None
+
+    funding_dir = os.path.join(data_parent, "crypto_futures", "funding")
+    funding_daily = _load_daily_funding_matrix(funding_dir, btc_index, list(usdt_close.columns))
+
     return MarketPanel(
         dates=btc_index,
         usdt_open=usdt_open,
@@ -229,7 +252,125 @@ def load_market_panel(data_root: Optional[str] = None, symbols: Optional[List[st
         alt_btc_close=alt_btc_close,
         fresh_btc=fresh_btc,
         daily_universe=daily_universe,
+        funding_daily=funding_daily,
+        hourly_data_dir=hourly_usdt_dir,
     )
+
+
+def _load_daily_funding_matrix(funding_dir: str, dates_index: pd.DatetimeIndex, symbols: List[str]) -> Optional[pd.DataFrame]:
+    """Load 8h Binance Futures funding Parquets aggregated to daily sum (positive = Longs pay Shorts)."""
+    if not funding_dir or not os.path.isdir(funding_dir):
+        return None
+    frames = {}
+    for sym in symbols:
+        p = os.path.join(funding_dir, f"{sym}.parquet")
+        if not os.path.exists(p):
+            continue
+        try:
+            fdf = pd.read_parquet(p)
+            if fdf.empty or "timestamp" not in fdf.columns or "funding_rate" not in fdf.columns:
+                continue
+            ts = pd.to_datetime(fdf["timestamp"])
+            if getattr(ts.dt, "tz", None) is not None:
+                ts = ts.dt.tz_convert("UTC").dt.tz_localize(None)
+            s = pd.Series(pd.to_numeric(fdf["funding_rate"], errors="coerce").values, index=ts)
+            daily_sum = s.resample("D").sum(min_count=1)
+            frames[sym] = daily_sum
+        except Exception:
+            continue
+    if not frames:
+        return None
+    return pd.DataFrame(frames).reindex(dates_index)
+
+
+def _get_symbol_1h_bars_by_day(panel: MarketPanel, symbol: str, custom_hourly_root: Optional[str] = None) -> Optional[dict]:
+    """
+    Lazy-load a symbol's 1H OHLC Parquet into a fast `{date_str: (opens, highs, lows, closes)}` dict
+    cached directly on `panel` for exact chronological 1H stop-loss replay.
+    """
+    h_dir = custom_hourly_root or panel.hourly_data_dir
+    if not h_dir or not os.path.isdir(h_dir):
+        return None
+    cache = getattr(panel, "_hourly_bars_cache", None)
+    if cache is None:
+        cache = {}
+        setattr(panel, "_hourly_bars_cache", cache)
+    key = (h_dir, symbol)
+    if key in cache:
+        return cache[key]
+
+    p = os.path.join(h_dir, f"{symbol}.parquet")
+    if not os.path.exists(p):
+        cache[key] = None
+        return None
+    try:
+        df = pd.read_parquet(p, columns=["timestamp", "open", "high", "low", "close"])
+        if df.empty:
+            cache[key] = None
+            return None
+        ts = pd.to_datetime(df["timestamp"])
+        if getattr(ts.dt, "tz", None) is not None:
+            ts = ts.dt.tz_convert("UTC").dt.tz_localize(None)
+        df = df.assign(_d=ts.dt.strftime("%Y-%m-%d")).sort_values("timestamp")
+        by_day = {}
+        for d_str, grp in df.groupby("_d", sort=False):
+            by_day[d_str] = (
+                grp["open"].to_numpy(dtype=float),
+                grp["high"].to_numpy(dtype=float),
+                grp["low"].to_numpy(dtype=float),
+                grp["close"].to_numpy(dtype=float),
+            )
+        cache[key] = by_day
+        return by_day
+    except Exception:
+        cache[key] = None
+        return None
+
+
+def _check_intraday_1h_atr_stop(
+    panel: MarketPanel,
+    open_pos: dict,
+    exec_dt: pd.Timestamp,
+    atr_val: float,
+    atr_mult: float,
+    custom_hourly_root: Optional[str] = None,
+) -> Optional[float]:
+    """
+    Replay the 24 closed 1H candles of `exec_dt` chronologically to check an exchange Stop-Market
+    trailing ATR stop. Updates `open_pos['peak']` / `open_pos['trough']` conservatively (checks
+    stop BEFORE updating favorable excursion on the same 1H bar).
+    Returns the exact fill price if triggered on `exec_dt`, else None.
+    """
+    if pd.isna(atr_val) or atr_val <= 0:
+        return None
+    by_day = _get_symbol_1h_bars_by_day(panel, open_pos["symbol"], custom_hourly_root=custom_hourly_root)
+    if not by_day:
+        return None
+    day_bars = by_day.get(exec_dt.strftime("%Y-%m-%d"))
+    if day_bars is None:
+        return None
+
+    opens, highs, lows, _ = day_bars
+    side = open_pos["side"]
+    band = float(atr_mult) * float(atr_val)
+
+    for k in range(len(opens)):
+        o_k, h_k, l_k = opens[k], highs[k], lows[k]
+        if not (np.isfinite(o_k) and np.isfinite(h_k) and np.isfinite(l_k)):
+            continue
+        if side == "short":
+            stop_px = open_pos["trough"] + band
+            if h_k >= stop_px:
+                return float(max(o_k, stop_px))
+            if l_k < open_pos["trough"]:
+                open_pos["trough"] = float(l_k)
+        else:
+            stop_px = open_pos["peak"] - band
+            if l_k <= stop_px:
+                return float(min(o_k, stop_px))
+            if h_k > open_pos["peak"]:
+                open_pos["peak"] = float(h_k)
+    return None
 
 
 def resolve_common_eval_dates(
@@ -484,8 +625,18 @@ def _precompute_indicators_for_config(panel: MarketPanel, cfg: StrategyConfig) -
     btc_skew = btc_ret.rolling(int(cfg.skew_window), min_periods=min_skew).skew()
 
     btc_sma = btc_close.rolling(int(cfg.sma_period), min_periods=int(cfg.sma_period)).mean()
+    fast_p = max(5, int(cfg.sma_period) // 3)
+    btc_sma_fast = btc_close.rolling(fast_p, min_periods=fast_p).mean()
     btc_above_confirm = _consecutive_true(btc_close > btc_sma, cfg.effective_btc_confirm())
     btc_below_confirm = _consecutive_true(btc_close < btc_sma, cfg.effective_btc_confirm())
+    btc_dual_above = _consecutive_true(btc_sma_fast > btc_sma, cfg.effective_btc_confirm())
+    btc_dual_below = _consecutive_true(btc_sma_fast < btc_sma, cfg.effective_btc_confirm())
+
+    don_w = max(5, int(cfg.donchian_window))
+    btc_donchian_low = panel.usdt_low["BTCUSDT"].rolling(don_w, min_periods=don_w).min().shift(1)
+    btc_donchian_high = panel.usdt_high["BTCUSDT"].rolling(don_w, min_periods=don_w).max().shift(1)
+    btc_donchian_breakdown = (btc_close < btc_donchian_low).fillna(False)
+    btc_donchian_breakout = (btc_close > btc_donchian_high).fillna(False)
 
     btc_above_exit = _consecutive_true(btc_close > btc_sma, cfg.btc_exit_confirm_days)
     btc_below_exit = _consecutive_true(btc_close < btc_sma, cfg.btc_exit_confirm_days)
@@ -507,6 +658,14 @@ def _precompute_indicators_for_config(panel: MarketPanel, cfg: StrategyConfig) -
     alt_rank_ret = alt_rank_ret.where(panel.fresh_usdt[alt_cols])
 
     daily_ret = usdt_close_ff1[alt_cols].pct_change(1, fill_method=None).where(panel.fresh_usdt[alt_cols])
+    vt_w = max(5, int(cfg.vol_target_window))
+    alt_ann_vol = daily_ret.rolling(vt_w, min_periods=max(5, vt_w // 2)).std() * np.sqrt(365.0)
+
+    # Optional 3-day rolling annualized funding rate (positive = Longs pay Shorts)
+    if panel.funding_daily is not None and not panel.funding_daily.empty:
+        funding_3d_ann = panel.funding_daily.rolling(3, min_periods=1).mean() * 365.0
+    else:
+        funding_3d_ann = pd.DataFrame(index=panel.dates)
 
     # ATR on USDT pairs
     prev_c = usdt_close_ff1[alt_cols].shift(1)
@@ -527,6 +686,10 @@ def _precompute_indicators_for_config(panel: MarketPanel, cfg: StrategyConfig) -
         "btc_sma": btc_sma,
         "btc_above_confirm": btc_above_confirm,
         "btc_below_confirm": btc_below_confirm,
+        "btc_dual_above": btc_dual_above,
+        "btc_dual_below": btc_dual_below,
+        "btc_donchian_breakdown": btc_donchian_breakdown,
+        "btc_donchian_breakout": btc_donchian_breakout,
         "btc_above_exit": btc_above_exit,
         "btc_below_exit": btc_below_exit,
         "btc_vol_ok": btc_vol_ok,
@@ -534,6 +697,8 @@ def _precompute_indicators_for_config(panel: MarketPanel, cfg: StrategyConfig) -
         "alt_btc_below": alt_btc_below,
         "alt_rank_ret": alt_rank_ret,
         "daily_ret": daily_ret,
+        "alt_ann_vol": alt_ann_vol,
+        "funding_3d_ann": funding_3d_ann,
         "alt_atr": alt_atr,
     }
 
@@ -608,13 +773,64 @@ def run_event_and_portfolio_study(
     if not allowed_sides:
         allowed_sides = ["short"]
 
+    def _close_position(open_pos: dict, exit_dt: pd.Timestamp, modeled_exit_px: float, exit_reason: str):
+        nonlocal equity_cash
+        psym = open_pos["symbol"]
+        pside = open_pos["side"]
+        price_ret = _signed_net_return(pside, open_pos["modeled_entry_px"], modeled_exit_px, one_way_cost)
+        if pd.isna(price_ret):
+            price_ret = 0.0
+        fund_usd = float(open_pos.get("funding_pnl_usd", 0.0))
+        returned_cash = max(0.0, open_pos["notional"] * (1.0 + price_ret) + fund_usd)
+        pnl_usd = returned_cash - open_pos["notional"]
+        total_net_ret = pnl_usd / max(1e-9, open_pos["notional"])
+        equity_cash += returned_cash
+
+        btc_in = float(panel.usdt_open.at[open_pos["entry_dt"], "BTCUSDT"])
+        btc_out = float(panel.usdt_open.at[exit_dt, "BTCUSDT"]) if exit_dt in panel.usdt_open.index else float(panel.usdt_close.at[exit_dt, "BTCUSDT"])
+        btc_same_ret = _signed_net_return(pside, btc_in, btc_out, one_way_cost)
+        port_impact_pct = (pnl_usd / max(1e-9, open_pos["portfolio_equity_at_entry"])) * 100.0
+
+        trades_records.append({
+            "event_id": open_pos["event_id"],
+            "symbol": psym,
+            "side": pside,
+            "signal_date": open_pos["signal_dt"].strftime("%Y-%m-%d"),
+            "entry_date": open_pos["entry_dt"].strftime("%Y-%m-%d"),
+            "exit_date": exit_dt.strftime("%Y-%m-%d"),
+            "holding_days": int((exit_dt - open_pos["entry_dt"]).days),
+            "open_00h00_entry": round(open_pos["raw_entry_px"], 6),
+            "modeled_00h05_entry": round(open_pos["modeled_entry_px"], 6),
+            "modeled_00h05_exit": round(modeled_exit_px, 6) if pd.notna(modeled_exit_px) else np.nan,
+            "net_return_pct": round(total_net_ret * 100.0, 4),
+            "funding_pnl_usd": round(fund_usd, 2),
+            "portfolio_impact_pct": round(port_impact_pct, 4),
+            "notional_usd": round(open_pos["notional"], 2),
+            "btc_same_dir_net_pct": round(btc_same_ret * 100.0, 4) if pd.notna(btc_same_ret) else np.nan,
+            "pnl_usd": round(pnl_usd, 2),
+            "equity_after": round(equity_cash, 2),
+            "exit_reason": exit_reason,
+            "universe_source": open_pos["univ_source"],
+        })
+        if open_pos["event_id"] is not None and open_pos["event_id"] < len(events_records):
+            prev_tr = events_records[open_pos["event_id"]].get("portfolio_trade_net_pct")
+            if pd.isna(prev_tr):
+                events_records[open_pos["event_id"]]["portfolio_trade_net_pct"] = round(total_net_ret * 100.0, 4)
+            else:
+                events_records[open_pos["event_id"]]["portfolio_trade_net_pct"] = round(0.5 * (prev_tr + total_net_ret * 100.0), 4)
+            events_records[open_pos["event_id"]]["portfolio_exit_date"] = exit_dt.strftime("%Y-%m-%d")
+            events_records[open_pos["event_id"]]["portfolio_exit_reason"] = exit_reason
+
+    has_hourly_root = bool(cfg.use_hourly_stops and (cfg.hourly_data_root or panel.hourly_data_dir))
+    has_funding_df = bool(cfg.use_funding_pnl and panel.funding_daily is not None and not panel.funding_daily.empty)
+
     for exec_idx in exec_indices:
         exec_dt = panel.dates[exec_idx]
         sig_idx = exec_idx - 1
         sig_dt = panel.dates[sig_idx]
         active_univ, univ_source = universe_by_date.get(sig_dt, ([], "missing"))
 
-        # ── 1. PORTFOLIO EXIT EVALUATION (per open position in basket) ──
+        # ── 1. PORTFOLIO DAILY EXIT EVALUATION AT 00:05 UTC (per open position in basket) ──
         still_open = []
         for open_pos in open_positions:
             psym = open_pos["symbol"]
@@ -622,17 +838,27 @@ def run_event_and_portfolio_study(
             fresh_on_sig = bool(panel.fresh_usdt.at[sig_dt, psym]) if psym in panel.fresh_usdt.columns else False
             fresh_on_exec = bool(panel.fresh_usdt.at[exec_dt, psym]) if psym in panel.fresh_usdt.columns else False
 
+            # Accrue previous closed day's real Futures funding cashflow (positive rate = Longs pay Shorts)
+            if has_funding_df and psym in panel.funding_daily.columns and sig_dt in panel.funding_daily.index:
+                fr_d = panel.funding_daily.at[sig_dt, psym]
+                if pd.notna(fr_d):
+                    sign_f = 1.0 if pside == "short" else -1.0
+                    open_pos["funding_pnl_usd"] = open_pos.get("funding_pnl_usd", 0.0) + open_pos["notional"] * sign_f * float(fr_d)
+
+            has_1h_for_sym = has_hourly_root and (_get_symbol_1h_bars_by_day(panel, psym, cfg.hourly_data_root) is not None)
+
             exit_reason = None
             if not fresh_on_sig or not fresh_on_exec:
                 exit_reason = "stale_or_delisted_protection"
             else:
                 cur_close = float(panel.usdt_close.at[sig_dt, psym])
-                if pside == "long":
-                    open_pos["peak"] = max(open_pos["peak"], cur_close)
-                else:
-                    open_pos["trough"] = min(open_pos["trough"], cur_close)
+                if not has_1h_for_sym:
+                    if pside == "long":
+                        open_pos["peak"] = max(open_pos["peak"], cur_close)
+                    else:
+                        open_pos["trough"] = min(open_pos["trough"], cur_close)
 
-                # Basket underperformance/outperformance stop (measured against active universe on sig_dt)
+                # Basket underperformance/outperformance stop
                 if cfg.use_basket_stop and psym in ind["daily_ret"].columns:
                     r_sym = ind["daily_ret"].at[sig_dt, psym]
                     b_cols = [s for s in active_univ if s in ind["daily_ret"].columns]
@@ -652,8 +878,8 @@ def run_event_and_portfolio_study(
                     elif pside == "short" and bool(ind["btc_above_exit"].at[sig_dt]):
                         exit_reason = "btc_trend_stop"
 
-                # ATR trailing stop
-                if exit_reason is None and cfg.use_atr_stop and psym in ind["alt_atr"].columns:
+                # Daily ATR trailing stop fallback (used when 1H Parquet bars are unavailable for `psym`)
+                if exit_reason is None and cfg.use_atr_stop and not has_1h_for_sym and psym in ind["alt_atr"].columns:
                     atr_v = ind["alt_atr"].at[sig_dt, psym]
                     if pd.notna(atr_v) and atr_v > 0:
                         if pside == "long" and cur_close < (open_pos["peak"] - float(cfg.atr_mult) * atr_v):
@@ -672,47 +898,7 @@ def run_event_and_portfolio_study(
                     )
                 else:
                     modeled_exit_px = _last_valid_close_up_to(panel, psym, open_pos["entry_idx"], sig_idx)
-
-                net_ret = _signed_net_return(pside, open_pos["modeled_entry_px"], modeled_exit_px, one_way_cost)
-                if pd.isna(net_ret):
-                    net_ret = 0.0
-                returned_cash = max(0.0, open_pos["notional"] * (1.0 + net_ret))
-                pnl_usd = returned_cash - open_pos["notional"]
-                equity_cash += returned_cash
-
-                btc_in = float(panel.usdt_open.at[open_pos["entry_dt"], "BTCUSDT"])
-                btc_out = float(panel.usdt_open.at[exec_dt, "BTCUSDT"])
-                btc_same_ret = _signed_net_return(pside, btc_in, btc_out, one_way_cost)
-                port_impact_pct = (pnl_usd / max(1e-9, open_pos["portfolio_equity_at_entry"])) * 100.0
-
-                trades_records.append({
-                    "event_id": open_pos["event_id"],
-                    "symbol": psym,
-                    "side": pside,
-                    "signal_date": open_pos["signal_dt"].strftime("%Y-%m-%d"),
-                    "entry_date": open_pos["entry_dt"].strftime("%Y-%m-%d"),
-                    "exit_date": exec_dt.strftime("%Y-%m-%d"),
-                    "holding_days": int((exec_dt - open_pos["entry_dt"]).days),
-                    "open_00h00_entry": round(open_pos["raw_entry_px"], 6),
-                    "modeled_00h05_entry": round(open_pos["modeled_entry_px"], 6),
-                    "modeled_00h05_exit": round(modeled_exit_px, 6),
-                    "net_return_pct": round(net_ret * 100.0, 4),
-                    "portfolio_impact_pct": round(port_impact_pct, 4),
-                    "notional_usd": round(open_pos["notional"], 2),
-                    "btc_same_dir_net_pct": round(btc_same_ret * 100.0, 4) if pd.notna(btc_same_ret) else np.nan,
-                    "pnl_usd": round(pnl_usd, 2),
-                    "equity_after": round(equity_cash, 2),
-                    "exit_reason": exit_reason,
-                    "universe_source": open_pos["univ_source"],
-                })
-                if open_pos["event_id"] is not None and open_pos["event_id"] < len(events_records):
-                    prev_tr = events_records[open_pos["event_id"]].get("portfolio_trade_net_pct")
-                    if pd.isna(prev_tr):
-                        events_records[open_pos["event_id"]]["portfolio_trade_net_pct"] = round(net_ret * 100.0, 4)
-                    else:
-                        events_records[open_pos["event_id"]]["portfolio_trade_net_pct"] = round(0.5 * (prev_tr + net_ret * 100.0), 4)
-                    events_records[open_pos["event_id"]]["portfolio_exit_date"] = exec_dt.strftime("%Y-%m-%d")
-                    events_records[open_pos["event_id"]]["portfolio_exit_reason"] = exit_reason
+                _close_position(open_pos, exec_dt, modeled_exit_px, exit_reason)
             else:
                 still_open.append(open_pos)
         open_positions = still_open
@@ -726,7 +912,7 @@ def run_event_and_portfolio_study(
             btc_sd = ind["btc_std"].at[sig_dt]
             btc_sk = ind["btc_skew"].at[sig_dt]
 
-            need_move_stats = cfg.use_btc_move_filter
+            need_move_stats = (cfg.entry_mode == "impulse") and cfg.use_btc_move_filter
             need_skew_stats = cfg.use_skew_filter
             stats_valid = True
             if need_move_stats and (pd.isna(btc_r) or pd.isna(btc_m) or pd.isna(btc_sd)):
@@ -740,12 +926,26 @@ def run_event_and_portfolio_study(
                 for candidate_side in allowed_sides:
                     if candidate_side == "long":
                         skew_pass = (btc_sk > float(cfg.skew_thresh)) if cfg.use_skew_filter else True
-                        move_pass = (btc_r > (btc_m + float(cfg.std_mult) * btc_sd)) if cfg.use_btc_move_filter else True
-                        trend_pass = bool(ind["btc_above_confirm"].at[sig_dt]) if cfg.use_btc_trend_filter else True
+                        if cfg.entry_mode == "donchian":
+                            move_pass = bool(ind["btc_donchian_breakout"].at[sig_dt])
+                            trend_pass = bool(ind["btc_above_confirm"].at[sig_dt]) if cfg.use_btc_trend_filter else True
+                        elif cfg.entry_mode == "dual_sma":
+                            move_pass = True
+                            trend_pass = bool(ind["btc_dual_above"].at[sig_dt])
+                        else:
+                            move_pass = (btc_r > (btc_m + float(cfg.std_mult) * btc_sd)) if cfg.use_btc_move_filter else True
+                            trend_pass = bool(ind["btc_above_confirm"].at[sig_dt]) if cfg.use_btc_trend_filter else True
                     else:
                         skew_pass = (btc_sk < -float(cfg.skew_thresh)) if cfg.use_skew_filter else True
-                        move_pass = (btc_r < (btc_m - float(cfg.std_mult) * btc_sd)) if cfg.use_btc_move_filter else True
-                        trend_pass = bool(ind["btc_below_confirm"].at[sig_dt]) if cfg.use_btc_trend_filter else True
+                        if cfg.entry_mode == "donchian":
+                            move_pass = bool(ind["btc_donchian_breakdown"].at[sig_dt])
+                            trend_pass = bool(ind["btc_below_confirm"].at[sig_dt]) if cfg.use_btc_trend_filter else True
+                        elif cfg.entry_mode == "dual_sma":
+                            move_pass = True
+                            trend_pass = bool(ind["btc_dual_below"].at[sig_dt])
+                        else:
+                            move_pass = (btc_r < (btc_m - float(cfg.std_mult) * btc_sd)) if cfg.use_btc_move_filter else True
+                            trend_pass = bool(ind["btc_below_confirm"].at[sig_dt]) if cfg.use_btc_trend_filter else True
 
                     if not (vol_pass and skew_pass and move_pass and trend_pass):
                         continue
@@ -761,6 +961,12 @@ def run_event_and_portfolio_study(
                                     continue
                             else:
                                 if bsym not in ind["alt_btc_below"].columns or not bool(ind["alt_btc_below"].at[sig_dt, bsym]):
+                                    continue
+                        # Anti-squeeze Funding Rate filter (skip Short if 3d annualized funding < min_short_funding_3d_ann)
+                        if cfg.use_funding_filter and candidate_side == "short" and not ind["funding_3d_ann"].empty:
+                            if sym in ind["funding_3d_ann"].columns and sig_dt in ind["funding_3d_ann"].index:
+                                f3_ann = ind["funding_3d_ann"].at[sig_dt, sym]
+                                if pd.notna(f3_ann) and float(f3_ann) < float(cfg.min_short_funding_3d_ann):
                                     continue
                         rk_val = ind["alt_rank_ret"].at[sig_dt, sym] if sym in ind["alt_rank_ret"].columns else np.nan
                         if cfg.use_alt_ranking and pd.isna(rk_val):
@@ -894,14 +1100,24 @@ def run_event_and_portfolio_study(
 
                     events_records.append(ev_row)
 
-                    # Open equal-weight positions in available basket slots
+                    # Open positions in available basket slots (equal-weight OR inverse-volatility targeting)
                     if picks_for_pf:
                         cur_pf_eq = equity_cash + sum(p["notional"] for p in open_positions)
-                        alloc_per_slot = equity_cash / float(free_slots)
+                        base_slot_budget = min(equity_cash / float(free_slots), cur_pf_eq / float(basket_slots))
                         for psym in picks_for_pf:
-                            equity_cash -= alloc_per_slot
+                            alloc = base_slot_budget
+                            if cfg.use_vol_targeting and psym in ind["alt_ann_vol"].columns and sig_dt in ind["alt_ann_vol"].index:
+                                avol = ind["alt_ann_vol"].at[sig_dt, psym]
+                                if pd.notna(avol) and float(avol) > 0.05:
+                                    scalar = min(1.0, float(cfg.target_ann_vol) / float(avol))
+                                    alloc = min(equity_cash, (cur_pf_eq / float(basket_slots)) * scalar)
+                            if alloc <= 1.0 or alloc > equity_cash + 1e-6:
+                                continue
+                            alloc = min(alloc, equity_cash)
+                            equity_cash -= alloc
                             pe_px = bask_entries[psym]
                             po_px = bask_opens[psym]
+                            has_1h_p = has_hourly_root and (_get_symbol_1h_bars_by_day(panel, psym, cfg.hourly_data_root) is not None)
                             c_exec = float(panel.usdt_close.at[exec_dt, psym])
                             open_positions.append({
                                 "event_id": ev_id,
@@ -912,19 +1128,40 @@ def run_event_and_portfolio_study(
                                 "entry_idx": exec_idx,
                                 "raw_entry_px": po_px,
                                 "modeled_entry_px": pe_px,
-                                "notional": alloc_per_slot,
+                                "notional": alloc,
+                                "funding_pnl_usd": 0.0,
                                 "portfolio_equity_at_entry": max(1.0, cur_pf_eq),
-                                "peak": max(pe_px, c_exec),
-                                "trough": min(pe_px, c_exec),
+                                "peak": pe_px if has_1h_p else max(pe_px, c_exec),
+                                "trough": pe_px if has_1h_p else min(pe_px, c_exec),
                                 "streak": 0,
                                 "univ_source": univ_source,
                             })
 
-        # ── 3. DAILY MARK-TO-MARKET EQUITY ──
+        # ── 2b. EXACT 1H INTRADAY ATR TRAILING STOP REPLAY ON `exec_dt` ──
+        if has_hourly_root and cfg.use_atr_stop and open_positions:
+            surviving = []
+            for open_pos in open_positions:
+                psym = open_pos["symbol"]
+                atr_v = (
+                    ind["alt_atr"].at[sig_dt, psym]
+                    if (psym in ind["alt_atr"].columns and sig_dt in ind["alt_atr"].index)
+                    else np.nan
+                )
+                stop_fill = _check_intraday_1h_atr_stop(
+                    panel, open_pos, exec_dt, atr_v, cfg.atr_mult, custom_hourly_root=cfg.hourly_data_root
+                )
+                if stop_fill is not None:
+                    _close_position(open_pos, exec_dt, stop_fill, "atr_trailing_stop_1h")
+                else:
+                    surviving.append(open_pos)
+            open_positions = surviving
+
+        # ── 3. DAILY MARK-TO-MARKET EQUITY (INCLUDING ACCRUED FUNDING) ──
         mtm_eq = equity_cash
         for open_pos in open_positions:
             psym = open_pos["symbol"]
             mtm_px = _last_valid_close_up_to(panel, psym, open_pos["entry_idx"], exec_idx)
+            fund_u = float(open_pos.get("funding_pnl_usd", 0.0))
             if pd.notna(mtm_px) and mtm_px > 0:
                 if open_pos["side"] == "long":
                     eff_in = open_pos["modeled_entry_px"] * (1.0 + one_way_cost)
@@ -932,9 +1169,9 @@ def run_event_and_portfolio_study(
                 else:
                     eff_in = open_pos["modeled_entry_px"] * max(1e-6, 1.0 - one_way_cost)
                     mtm_ret = (eff_in - mtm_px) / eff_in
-                mtm_eq += max(0.0, open_pos["notional"] * (1.0 + mtm_ret))
+                mtm_eq += max(0.0, open_pos["notional"] * (1.0 + mtm_ret) + fund_u)
             else:
-                mtm_eq += open_pos["notional"]
+                mtm_eq += max(0.0, open_pos["notional"] + fund_u)
 
         equity_curve.append({"date": exec_dt, "Momentum_Equity": mtm_eq})
 
@@ -943,44 +1180,8 @@ def run_event_and_portfolio_study(
         last_idx = exec_indices[-1]
         last_dt = panel.dates[last_idx]
         for open_pos in open_positions:
-            psym = open_pos["symbol"]
-            pside = open_pos["side"]
-            last_px = _last_valid_close_up_to(panel, psym, open_pos["entry_idx"], last_idx)
-            net_ret = _signed_net_return(pside, open_pos["modeled_entry_px"], last_px, one_way_cost)
-            if pd.isna(net_ret):
-                net_ret = 0.0
-            returned_cash = max(0.0, open_pos["notional"] * (1.0 + net_ret))
-            pnl_usd = returned_cash - open_pos["notional"]
-            equity_cash += returned_cash
-            btc_in = float(panel.usdt_open.at[open_pos["entry_dt"], "BTCUSDT"])
-            btc_out = float(panel.usdt_close.at[last_dt, "BTCUSDT"])
-            btc_same_ret = _signed_net_return(pside, btc_in, btc_out, one_way_cost)
-            port_impact_pct = (pnl_usd / max(1e-9, open_pos["portfolio_equity_at_entry"])) * 100.0
-
-            trades_records.append({
-                "event_id": open_pos["event_id"],
-                "symbol": psym,
-                "side": pside,
-                "signal_date": open_pos["signal_dt"].strftime("%Y-%m-%d"),
-                "entry_date": open_pos["entry_dt"].strftime("%Y-%m-%d"),
-                "exit_date": last_dt.strftime("%Y-%m-%d"),
-                "holding_days": int((last_dt - open_pos["entry_dt"]).days),
-                "open_00h00_entry": round(open_pos["raw_entry_px"], 6),
-                "modeled_00h05_entry": round(open_pos["modeled_entry_px"], 6),
-                "modeled_00h05_exit": round(last_px, 6) if pd.notna(last_px) else np.nan,
-                "net_return_pct": round(net_ret * 100.0, 4),
-                "portfolio_impact_pct": round(port_impact_pct, 4),
-                "notional_usd": round(open_pos["notional"], 2),
-                "btc_same_dir_net_pct": round(btc_same_ret * 100.0, 4) if pd.notna(btc_same_ret) else np.nan,
-                "pnl_usd": round(pnl_usd, 2),
-                "equity_after": round(equity_cash, 2),
-                "exit_reason": "open_end_of_sample",
-                "universe_source": open_pos["univ_source"],
-            })
-            if open_pos["event_id"] is not None and open_pos["event_id"] < len(events_records):
-                events_records[open_pos["event_id"]]["portfolio_trade_net_pct"] = round(net_ret * 100.0, 4)
-                events_records[open_pos["event_id"]]["portfolio_exit_date"] = last_dt.strftime("%Y-%m-%d")
-                events_records[open_pos["event_id"]]["portfolio_exit_reason"] = "open_end_of_sample"
+            last_px = _last_valid_close_up_to(panel, open_pos["symbol"], open_pos["entry_idx"], last_idx)
+            _close_position(open_pos, last_dt, last_px, "open_end_of_sample")
 
     events_df = pd.DataFrame(events_records)
     trades_df = pd.DataFrame(trades_records)

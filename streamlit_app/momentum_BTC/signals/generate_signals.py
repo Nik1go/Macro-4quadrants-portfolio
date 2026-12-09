@@ -356,3 +356,178 @@ def generate_daily_signals(indicators, state=None, basket_size=BASKET_SIZE):
 
     save_state(state)
     return report, state
+
+
+def _compute_latest_daily_atr(csv_path: str, atr_period: int = 14) -> float:
+    """Compute latest closed daily ATR(atr_period) from a symbol's daily OHLCV CSV."""
+    if not os.path.exists(csv_path):
+        return np.nan
+    try:
+        df = pd.read_csv(csv_path, parse_dates=["date"]).drop_duplicates(subset=["date"], keep="last").sort_values("date")
+        if len(df) < atr_period + 1:
+            return np.nan
+        h = pd.to_numeric(df["high"], errors="coerce")
+        l = pd.to_numeric(df["low"], errors="coerce")
+        c = pd.to_numeric(df["close"], errors="coerce")
+        prev_c = c.shift(1)
+        tr = pd.concat([(h - l), (h - prev_c).abs(), (l - prev_c).abs()], axis=1).max(axis=1)
+        atr = tr.rolling(atr_period, min_periods=atr_period).mean().iloc[-1]
+        return float(atr) if pd.notna(atr) and atr > 0 else np.nan
+    except Exception:
+        return np.nan
+
+
+def evaluate_1h_intraday_stops(
+    state: dict = None,
+    crypto_dir: str = None,
+    hourly_usdt_dir: str = None,
+    atr_period: int = 14,
+    atr_mult: float = 2.0,
+) -> dict:
+    """
+    Live 1H Intraday ATR Trailing Stop Monitor (called every hour by `dag_crypto_momentum_1h`).
+
+    Replays strictly CLOSED 1H candles chronologically since the last check for each open
+    position in `state.json`. Uses the same conservative Stop-Market order as the backtest:
+    checks the stop threshold BEFORE updating `trough`/`peak` on each 1H bar, and fills at
+    `max(open, stop_level)` for Shorts (or `min(open, stop_level)` for Longs) to handle gap-ups.
+    """
+    c_dir = crypto_dir if crypto_dir is not None else _get_crypto_dir()
+    state_path = os.path.join(c_dir, "state.json")
+
+    if state is None:
+        if os.path.exists(state_path):
+            with open(state_path, "r", encoding="utf-8") as f:
+                state = json.load(f)
+        else:
+            state = load_state()
+
+    positions = list(state.get("positions", []))
+    if not positions:
+        return {"checked": 0, "triggered": []}
+
+    if hourly_usdt_dir is None:
+        hourly_usdt_dir = os.path.join(os.path.dirname(c_dir), "crypto_1h", "ALT_USDT")
+
+    if not os.path.isdir(hourly_usdt_dir):
+        return {"checked": 0, "triggered": [], "note": "hourly_dir_missing"}
+
+    surviving = []
+    triggered = []
+    state_changed = False
+
+    for pos in positions:
+        symbol = pos["symbol"]
+        side = pos.get("side", "short")
+        pq_path = os.path.join(hourly_usdt_dir, f"{symbol}.parquet")
+        daily_csv = os.path.join(c_dir, "ALT_USDT", f"{symbol}.csv")
+
+        if not os.path.exists(pq_path):
+            surviving.append(pos)
+            continue
+
+        atr_val = _compute_latest_daily_atr(daily_csv, atr_period=atr_period)
+        if pd.isna(atr_val) or atr_val <= 0:
+            surviving.append(pos)
+            continue
+
+        try:
+            df_1h = pd.read_parquet(pq_path)
+            df_1h["timestamp"] = pd.to_datetime(df_1h["timestamp"])
+            df_1h = df_1h.drop_duplicates(subset=["timestamp"], keep="last").sort_values("timestamp")
+        except Exception:
+            surviving.append(pos)
+            continue
+
+        if pos.get("last_1h_check_utc"):
+            since_ts = pd.Timestamp(pos["last_1h_check_utc"])
+            bars = df_1h[df_1h["timestamp"] > since_ts]
+        else:
+            # Signal on `entry_date` (J-1) executes on day J 00:05 UTC -> monitor from J 00:00 UTC onwards
+            entry_dt = pd.Timestamp(pos.get("entry_date", "2020-01-01")) + pd.Timedelta(days=1)
+            bars = df_1h[df_1h["timestamp"] >= entry_dt]
+
+        if bars.empty:
+            surviving.append(pos)
+            continue
+
+        hit_price = None
+        hit_ts = None
+        last_bar_ts = bars["timestamp"].iloc[-1]
+
+        if side == "short":
+            trough = float(pos.get("trough", pos["entry_price"]))
+            for _, row in bars.iterrows():
+                o_h, h_h, l_h = float(row["open"]), float(row["high"]), float(row["low"])
+                stop_lvl = trough + float(atr_mult) * atr_val
+                if h_h >= stop_lvl:
+                    hit_price = max(o_h, stop_lvl)
+                    hit_ts = row["timestamp"]
+                    break
+                if l_h < trough:
+                    trough = l_h
+            pos["trough"] = trough
+        else:
+            peak = float(pos.get("peak", pos["entry_price"]))
+            for _, row in bars.iterrows():
+                o_h, h_h, l_h = float(row["open"]), float(row["high"]), float(row["low"])
+                stop_lvl = peak - float(atr_mult) * atr_val
+                if l_h <= stop_lvl:
+                    hit_price = min(o_h, stop_lvl)
+                    hit_ts = row["timestamp"]
+                    break
+                if h_h > peak:
+                    peak = h_h
+            pos["peak"] = peak
+
+        pos["last_1h_check_utc"] = str(last_bar_ts)
+        state_changed = True
+
+        if hit_price is not None:
+            qty = float(pos.get("qty", 0.0))
+            entry_price = float(pos.get("entry_price", hit_price))
+            if side == "long":
+                trade_pnl = (hit_price - entry_price) * qty
+            else:
+                trade_pnl = (entry_price - hit_price) * qty
+            exit_value = max(0.0, entry_price * qty + trade_pnl)
+
+            state["cash"] = float(state.get("cash", 0.0)) + exit_value
+            state["realized_pnl"] = float(state.get("realized_pnl", 0.0)) + trade_pnl
+            state.setdefault("underperf_streaks", {}).pop(f"{symbol}_{side}", None)
+
+            event_rec = {
+                "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "stop_bar_utc": str(hit_ts),
+                "symbol": symbol,
+                "side": side,
+                "reason": "atr_trailing_stop_1h",
+                "entry_price": round(entry_price, 8),
+                "exit_price": round(hit_price, 8),
+                "atr_14d": round(atr_val, 8),
+                "qty": round(qty, 6),
+                "trade_pnl": round(trade_pnl, 4),
+            }
+            triggered.append(event_rec)
+            print(
+                f"   [1H STOP] EXIT {side.upper()} {symbol} at {hit_ts} | "
+                f"entry={entry_price:.4f} stop_fill={hit_price:.4f} PnL={trade_pnl:+.2f} USD"
+            )
+        else:
+            surviving.append(pos)
+
+    state["positions"] = surviving
+    if state_changed:
+        os.makedirs(os.path.dirname(state_path), exist_ok=True)
+        with open(state_path, "w", encoding="utf-8") as f:
+            json.dump(state, f, indent=2, default=str)
+
+    if triggered:
+        signals_dir = os.path.join(c_dir, "signals")
+        os.makedirs(signals_dir, exist_ok=True)
+        log_path = os.path.join(signals_dir, "intraday_1h_stops.jsonl")
+        with open(log_path, "a", encoding="utf-8") as f:
+            for rec in triggered:
+                f.write(json.dumps(rec, default=str) + "\n")
+
+    return {"checked": len(positions), "triggered": triggered}
