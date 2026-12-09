@@ -1221,8 +1221,21 @@ class TestHourlyStopsFundingAndWalkForward(unittest.TestCase):
         # Risk-adjusted ranking must pick STEADYUSDT over noisy coin on first slot
         self.assertEqual(res_gate["trades_df"].iloc[0]["symbol"], "STEADYUSDT")
 
-        # 2) long_btc_only buys BTCUSDT directly in Bull regime
-        cfg_btc = es.StrategyConfig(
+        # 2) long_btc_only buys BTCUSDT directly in Bull regime, and Spot-Long pays 0% funding while Perp-Long pays funding
+        panel_f = es.MarketPanel(
+            dates=dates,
+            usdt_open=usdt_open,
+            usdt_high=usdt_high,
+            usdt_low=usdt_low,
+            usdt_close=usdt_close,
+            usdt_quote_vol=usdt_qvol,
+            fresh_usdt=fresh_u,
+            alt_btc_close=alt_btc,
+            fresh_btc=fresh_b,
+            daily_universe={},
+            funding_daily=pd.DataFrame({"BTCUSDT": 0.001, "STEADYUSDT": 0.001, "NOISYUSDT": 0.001}, index=dates),
+        )
+        cfg_btc_spot = es.StrategyConfig(
             start_date="2023-11-01",
             allow_long=True,
             allow_short=True,
@@ -1234,15 +1247,37 @@ class TestHourlyStopsFundingAndWalkForward(unittest.TestCase):
             use_vol_filter=False,
             use_basket_stop=False,
             use_hourly_stops=False,
+            use_funding_pnl=True,
+            spot_long_zero_funding=True,
             basket_size=6,
         )
-        res_btc = es.run_event_and_portfolio_study(panel, cfg_btc, compute_ci=False)
+        res_btc = es.run_event_and_portfolio_study(panel_f, cfg_btc_spot, compute_ci=False)
         self.assertGreater(len(res_btc["trades_df"]), 0)
         self.assertEqual(set(res_btc["trades_df"]["symbol"]), {"BTCUSDT"})
+        self.assertEqual(float(res_btc["trades_df"]["funding_pnl_usd"].sum()), 0.0)
 
-        # 3) Multi-Horizon CTA study runner returns all 11 rows (M0..M10) with yearly return columns
+        cfg_btc_perp = es.StrategyConfig(
+            start_date="2023-11-01",
+            allow_long=True,
+            allow_short=True,
+            entry_mode="multi_horizon",
+            mh_secular_gate=True,
+            long_btc_only=True,
+            exit_mode="catastrophe_plus_regime",
+            sma_period=60,
+            use_vol_filter=False,
+            use_basket_stop=False,
+            use_hourly_stops=False,
+            use_funding_pnl=True,
+            spot_long_zero_funding=False,
+            basket_size=6,
+        )
+        res_btc_perp = es.run_event_and_portfolio_study(panel_f, cfg_btc_perp, compute_ci=False)
+        self.assertLess(float(res_btc_perp["trades_df"]["funding_pnl_usd"].sum()), 0.0)
+
+        # 3) Multi-Horizon CTA study runner returns all 13 rows (M0..M12) with yearly return columns
         cta_df = rwf.run_multi_horizon_cta_study(panel, start_date="2023-11-01")
-        self.assertEqual(len(cta_df), 11)
+        self.assertEqual(len(cta_df), 13)
         self.assertIn("delta_sharpe", cta_df.columns)
         self.assertIn("ret_2024", cta_df.columns)
 

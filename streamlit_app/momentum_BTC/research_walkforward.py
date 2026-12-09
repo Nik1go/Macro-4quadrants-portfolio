@@ -699,6 +699,8 @@ def run_multi_horizon_cta_study(
         ("M8_MH_Secular_LongBTC_ShortAlts", replace(mh_sec, long_btc_only=True)),
         ("M9_MH_Strict3of3_LongBTC_ShortAlts", replace(mh_sec, mh_require_all_three=True, long_btc_only=True)),
         ("M10_MH_Secular_RiskAdj30_AsymExit", replace(mh_sec, alt_rank_window=30, alt_rank_mode="risk_adj", exit_mode="asymmetric_structural")),
+        ("M11_3State_SMA60_LongSpotBTC_ShortAlts", replace(m0, long_btc_only=True)),
+        ("M12_3State_SMA60_LongSpotBTC_ShortRiskAdj30", replace(m0, long_btc_only=True, alt_rank_window=30, alt_rank_mode="risk_adj")),
     ]
 
     rows = []
@@ -726,23 +728,23 @@ def run_multi_horizon_cta_study(
 
 def _candidate_grid() -> List[Dict[str, object]]:
     """
-    Compact, economically grounded Multi-Horizon CTA Walk-Forward grid (24 configs).
-    Lower trial count (24 vs 36) directly tightens the DSR multiple-testing hurdle and
-    drops refuted derivatives filters (Whales/Retails/OI).
+    Compact, economically grounded Multi-Horizon CTA Walk-Forward grid (12 configs).
+    Drops refuted `asymmetric_structural` exit (`+1.26%` in ablation) and refuted derivatives filters,
+    keeping only clean regime, ranking, and Bull-leg (Spot BTC vs Spot Alts) choices with realistic
+    Spot-Long (0% funding) / Perp-Short (real 8h funding) execution.
     """
     grid = []
     for regime_mode in ("regime_3state", "mh_secular", "mh_strict"):
-        for exit_mode in ("catastrophe_plus_regime", "asymmetric_structural"):
-            for rank_mode in ("raw_14d", "risk_adj_30d"):
-                for long_mode in ("alts", "btc"):
-                    grid.append(
-                        {
-                            "regime_mode": regime_mode,
-                            "exit_mode": exit_mode,
-                            "rank_mode": rank_mode,
-                            "long_mode": long_mode,
-                        }
-                    )
+        for rank_mode in ("raw_14d", "risk_adj_30d"):
+            for long_mode in ("alts", "btc"):
+                grid.append(
+                    {
+                        "regime_mode": regime_mode,
+                        "exit_mode": "catastrophe_plus_regime",
+                        "rank_mode": rank_mode,
+                        "long_mode": long_mode,
+                    }
+                )
     return grid
 
 
@@ -1134,7 +1136,7 @@ def run_full_walkforward_suite(
         )
         print(futures_df.to_string(index=False))
 
-    print("\n[4/5] Running Multi-Horizon CTA Consensus & Risk-Adjusted Momentum Study (M0..M10, common dates)...")
+    print("\n[4/5] Running Multi-Horizon CTA Consensus & Risk-Adjusted Momentum Study (M0..M12, Spot-Long / Perp-Short)...")
     cta_df = run_multi_horizon_cta_study(
         panel, start_date=start_date, end_date=end_date, archived_only=archived_only
     )
@@ -1144,7 +1146,7 @@ def run_full_walkforward_suite(
         wf_res: Dict[str, object] = {"skipped": True, "oos_stats": {}, "oos_benchmark_stats": {}, "dsr": {}}
         print("\n[5/5] Walk-Forward skipped.")
     else:
-        print("\n[5/5] Running Strict Chronological Walk-Forward Parameter Selection (24-config CTA Grid, Blind OOS)...")
+        print("\n[5/5] Running Strict Chronological Walk-Forward Parameter Selection (12-config CTA Grid, Blind OOS)...")
         wf_res = run_strict_walk_forward(
             panel, start_date=start_date, end_date=end_date, archived_only=archived_only
         )

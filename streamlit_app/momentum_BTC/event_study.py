@@ -97,6 +97,7 @@ class StrategyConfig:
     target_ann_vol: float = 0.50  # 50% annualized target vol (crypto-realistic, capped at 1x)
     vol_target_window: int = 20
     use_funding_pnl: bool = True
+    spot_long_zero_funding: bool = True  # Unleveraged Longs (<= 1x) trade Spot (0% funding); Shorts trade Perp (real 8h funding)
     use_funding_filter: bool = False
     min_short_funding_3d_ann: float = -0.20  # Skip Short if 3d annualized funding < -20% (crowded short / bleed)
     use_long_funding_filter: bool = False
@@ -1072,8 +1073,10 @@ def run_event_and_portfolio_study(
             fresh_on_sig = bool(panel.fresh_usdt.at[sig_dt, psym]) if psym in panel.fresh_usdt.columns else False
             fresh_on_exec = bool(panel.fresh_usdt.at[exec_dt, psym]) if psym in panel.fresh_usdt.columns else False
 
-            # Accrue previous closed day's real Futures funding cashflow (positive rate = Longs pay Shorts)
-            if has_funding_df and psym in panel.funding_daily.columns and sig_dt in panel.funding_daily.index:
+            # Accrue previous closed day's real Futures funding cashflow (positive rate = Longs pay Shorts).
+            # Unleveraged Longs (<= 1x) can execute on Spot with 0% funding when `spot_long_zero_funding=True`.
+            apply_funding_pos = has_funding_df and (pside == "short" or not cfg.spot_long_zero_funding)
+            if apply_funding_pos and psym in panel.funding_daily.columns and sig_dt in panel.funding_daily.index:
                 fr_d = panel.funding_daily.at[sig_dt, psym]
                 if pd.notna(fr_d):
                     sign_f = 1.0 if pside == "short" else -1.0
