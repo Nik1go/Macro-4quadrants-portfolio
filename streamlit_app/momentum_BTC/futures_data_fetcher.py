@@ -132,46 +132,65 @@ def discover_target_symbols(
     max_symbols: Optional[int] = None,
 ) -> List[str]:
     """
-    Collect candidate USDT symbols from our 1H and daily universes so Futures data aligns
-    with the exact symbols evaluated in the backtest and live pipeline.
+    Collect candidate USDT symbols prioritized by actual Top-N backtest relevance:
+    1) BTCUSDT
+    2) Symbols appearing most frequently in `daily_universe.json` + `daily_universe_vision.json`
+       (so `--max-symbols 100` always captures ETH, SOL, XRP, BNB, DOGE, SUI, AVAX, LINK, etc.
+       rather than alphabetical `A*` micro-caps)
+    3) Symbols present in `data/crypto_1h/ALT_USDT`
+    4) Remaining daily/funding universe symbols.
     """
     project_root = os.path.dirname(os.path.dirname(CURRENT_DIR))
-    candidates: Set[str] = {"BTCUSDT"}
+    freq_counts: Dict[str, int] = {}
 
-    # 1) 1H universe master + 1H Parquet folder
-    u1h_path = os.path.join(project_root, "data", "crypto_1h", "universe_master_1h.json")
-    if os.path.exists(u1h_path):
-        try:
-            with open(u1h_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            candidates.update(data.get("usdt_symbols", []))
-        except Exception:
-            pass
+    for univ_fname in ("daily_universe.json", "daily_universe_vision.json"):
+        upath = os.path.join(project_root, "data", "crypto", univ_fname)
+        if os.path.exists(upath):
+            try:
+                with open(upath, "r", encoding="utf-8") as f:
+                    du = json.load(f)
+                weight = 3 if univ_fname == "daily_universe.json" else 1
+                for snap in du.values():
+                    for sym in snap.get("usdt_symbols", []):
+                        freq_counts[sym] = freq_counts.get(sym, 0) + weight
+            except Exception:
+                pass
 
+    hourly_syms: Set[str] = set()
     alt_1h_dir = os.path.join(project_root, "data", "crypto_1h", "ALT_USDT")
     if os.path.exists(alt_1h_dir):
         for fn in os.listdir(alt_1h_dir):
             if fn.endswith(".parquet"):
-                candidates.add(fn[:-8])
+                hourly_syms.add(fn[:-8])
 
-    # 2) Daily universe master
+    candidates: Set[str] = {"BTCUSDT"} | set(freq_counts.keys()) | hourly_syms
+
+    u1h_path = os.path.join(project_root, "data", "crypto_1h", "universe_master_1h.json")
+    if os.path.exists(u1h_path):
+        try:
+            with open(u1h_path, "r", encoding="utf-8") as f:
+                candidates.update(json.load(f).get("usdt_symbols", []))
+        except Exception:
+            pass
+
     ud_path = os.path.join(project_root, "data", "crypto", "universe_master.json")
     if os.path.exists(ud_path):
         try:
             with open(ud_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            candidates.update(data.get("usdt_symbols", []))
+                candidates.update(json.load(f).get("usdt_symbols", []))
         except Exception:
             pass
 
-    # 3) Existing funding files
     _, funding_dir, _ = _get_futures_dirs(futures_root)
     if os.path.exists(funding_dir):
         for fn in os.listdir(funding_dir):
             if fn.endswith(".parquet"):
                 candidates.add(fn[:-8])
 
-    ordered = ["BTCUSDT"] + sorted(s for s in candidates if s != "BTCUSDT")
+    def _sort_key(s: str):
+        return (-freq_counts.get(s, 0), 0 if s in hourly_syms else 1, s)
+
+    ordered = ["BTCUSDT"] + sorted((s for s in candidates if s != "BTCUSDT"), key=_sort_key)
     if max_symbols is not None and max_symbols > 0:
         ordered = ordered[: int(max_symbols)]
     return ordered
