@@ -601,52 +601,154 @@ def run_futures_derivatives_ablation(
     return pd.DataFrame(rows)
 
 
-def _candidate_grid(has_deriv_data: bool = False) -> List[Dict[str, object]]:
+def _yearly_returns_from_equity(eq_df: pd.DataFrame, init_cash: float = 10000.0) -> Dict[str, float]:
+    """Compute calendar-year compound returns (%) from an equity DataFrame."""
+    if eq_df is None or eq_df.empty or "Momentum_Equity" not in eq_df.columns:
+        return {}
+    s = eq_df["Momentum_Equity"].astype(float).dropna()
+    if s.empty:
+        return {}
+    out: Dict[str, float] = {}
+    prev_end = float(init_cash)
+    for yr, grp in s.groupby(s.index.year):
+        if grp.empty:
+            continue
+        end_val = float(grp.iloc[-1])
+        ret_pct = ((end_val / max(1e-9, prev_end)) - 1.0) * 100.0
+        out[f"ret_{int(yr)}"] = round(ret_pct, 1)
+        prev_end = end_val
+    return out
+
+
+def run_multi_horizon_cta_study(
+    panel: es.MarketPanel,
+    start_date: str,
+    end_date: Optional[str] = None,
+    archived_only: bool = False,
+) -> pd.DataFrame:
     """
-    Focused, economically grounded trend-following & structural-exit grid for Walk-Forward (36 configs).
-    When Futures Funding/Sentiment data is available, searches over `deriv_mode`
-    (`none`, `long_funding_30`, `funding_whale_oi`) at fixed `basket_size=6` (which dominated 11/11 folds)
-    while preserving the exact 36-trial DSR budget.
+    Isolated ablation of institutional Multi-Horizon CTA Trend-Following upgrades on
+    100% IDENTICAL common evaluation dates (pre-aligned for 120d slow SMA warmup):
+    - Multi-Horizon Consensus (`SMA 30/60/120` scaled 0% / 50% / 100% vs strict 3/3)
+    - Secular Gate (never Short when BTC > SMA 120, eliminating bull-market dip shorts)
+    - Risk-Adjusted Momentum Ranking (`30d return / 30d vol` vs raw 14d pump chasing)
+    - Asymmetric Structural Exit (keep ALT/BTC invalidation on Shorts; drop Long ALT/BTC whipsaw)
+    - Long BTC in Bull + Short Weakest Alts in Bear (no altcoin dilution / funding bleed in Bull).
+    """
+    has_1h = panel.hourly_data_dir is not None and os.path.isdir(panel.hourly_data_dir)
+    has_funding = panel.funding_daily is not None and not panel.funding_daily.empty
+
+    common_dates, _, _ = es.resolve_common_eval_dates(
+        panel,
+        start_date=start_date,
+        end_date=end_date,
+        required_warmup_bars=130,
+    )
+    if len(common_dates) == 0:
+        return pd.DataFrame()
+
+    m0 = es.StrategyConfig(
+        start_date=start_date,
+        end_date=end_date,
+        archived_only=archived_only,
+        allow_long=True,
+        allow_short=True,
+        basket_size=6,
+        use_skew_filter=False,
+        use_vol_filter=False,
+        use_btc_move_filter=False,
+        use_btc_trend_filter=True,
+        use_alt_btc_filter=True,
+        use_confirm_days=True,
+        use_alt_ranking=True,
+        entry_mode="regime_3state",
+        exit_mode="catastrophe_plus_regime",
+        sma_period=60,
+        alt_rank_window=14,
+        alt_rank_mode="raw",
+        use_atr_stop=True,
+        use_hourly_stops=has_1h,
+        catastrophe_atr_mult=4.0,
+        use_basket_stop=False,
+        use_vol_targeting=True,
+        target_ann_vol=0.50,
+        use_funding_pnl=has_funding,
+        use_funding_filter=has_funding,
+        min_short_funding_3d_ann=-0.20,
+    )
+
+    mh_sec = replace(
+        m0,
+        entry_mode="multi_horizon",
+        mh_fast_sma=30,
+        mh_med_sma=60,
+        mh_slow_sma=120,
+        mh_require_all_three=False,
+        mh_secular_gate=True,
+    )
+
+    variants: List[Tuple[str, es.StrategyConfig]] = [
+        ("M0_Base_LS_3State_SMA60", m0),
+        ("M1_MH_30_60_120_Scaled_NoGate", replace(mh_sec, mh_secular_gate=False)),
+        ("M2_MH_30_60_120_SecularGate", mh_sec),
+        ("M3_MH_20_60_120_Strict3of3", replace(mh_sec, mh_fast_sma=20, mh_require_all_three=True)),
+        ("M4_MH_30_60_120_Strict3of3", replace(mh_sec, mh_require_all_three=True)),
+        ("M5_Base_RiskAdjRank_30d", replace(m0, alt_rank_window=30, alt_rank_mode="risk_adj")),
+        ("M6_MH_Secular_RiskAdjRank_30d", replace(mh_sec, alt_rank_window=30, alt_rank_mode="risk_adj")),
+        ("M7_MH_Secular_AsymExit", replace(mh_sec, exit_mode="asymmetric_structural")),
+        ("M8_MH_Secular_LongBTC_ShortAlts", replace(mh_sec, long_btc_only=True)),
+        ("M9_MH_Strict3of3_LongBTC_ShortAlts", replace(mh_sec, mh_require_all_three=True, long_btc_only=True)),
+        ("M10_MH_Secular_RiskAdj30_AsymExit", replace(mh_sec, alt_rank_window=30, alt_rank_mode="risk_adj", exit_mode="asymmetric_structural")),
+    ]
+
+    rows = []
+    base_ret = 0.0
+    base_sr = 0.0
+    for idx, (label, cfg) in enumerate(variants):
+        res = es.run_event_and_portfolio_study(panel, cfg, forced_eval_dates=common_dates, compute_ci=False)
+        ps = res["portfolio_stats"]
+        yr_rets = _yearly_returns_from_equity(res["equity_df"])
+        extra = {
+            "n_long": int(ps.get("n_long_trades", 0)),
+            "n_short": int(ps.get("n_short_trades", 0)),
+        }
+        extra.update(yr_rets)
+        row = _extract_row(label, res, extra=extra)
+        if idx == 0:
+            base_ret = float(row["total_return_pct"])
+            base_sr = float(row["sharpe"])
+        row["delta_ret_pct"] = round(float(row["total_return_pct"]) - base_ret, 2)
+        row["delta_sharpe"] = round(float(row["sharpe"]) - base_sr, 2)
+        rows.append(row)
+
+    return pd.DataFrame(rows)
+
+
+def _candidate_grid() -> List[Dict[str, object]]:
+    """
+    Compact, economically grounded Multi-Horizon CTA Walk-Forward grid (24 configs).
+    Lower trial count (24 vs 36) directly tightens the DSR multiple-testing hurdle and
+    drops refuted derivatives filters (Whales/Retails/OI).
     """
     grid = []
-    if has_deriv_data:
-        for allow_long in (False, True):
-            for exit_mode in ("catastrophe_plus_regime", "daily_swing_invalidation"):
-                for sma_period in (40, 60, 80):
-                    for deriv_mode in ("none", "long_funding_30", "funding_whale_oi"):
-                        grid.append(
-                            {
-                                "entry_mode": "regime_3state",
-                                "allow_long": allow_long,
-                                "exit_mode": exit_mode,
-                                "sma_period": sma_period,
-                                "alt_rank_window": 14,
-                                "basket_size": 6,
-                                "deriv_mode": deriv_mode,
-                            }
-                        )
-    else:
-        for allow_long in (False, True):
-            for exit_mode in ("catastrophe_plus_regime", "daily_swing_invalidation", "pure_regime_cat4"):
-                for sma_period in (40, 60, 80):
-                    for basket_size in (6, 10):
-                        grid.append(
-                            {
-                                "entry_mode": "regime_3state",
-                                "allow_long": allow_long,
-                                "exit_mode": exit_mode,
-                                "sma_period": sma_period,
-                                "alt_rank_window": 14,
-                                "basket_size": basket_size,
-                                "deriv_mode": "none",
-                            }
-                        )
+    for regime_mode in ("regime_3state", "mh_secular", "mh_strict"):
+        for exit_mode in ("catastrophe_plus_regime", "asymmetric_structural"):
+            for rank_mode in ("raw_14d", "risk_adj_30d"):
+                for long_mode in ("alts", "btc"):
+                    grid.append(
+                        {
+                            "regime_mode": regime_mode,
+                            "exit_mode": exit_mode,
+                            "rank_mode": rank_mode,
+                            "long_mode": long_mode,
+                        }
+                    )
     return grid
 
 
 def _param_distance(a: dict, b: dict) -> int:
     """Count how many discrete parameter dimensions differ between two candidate configs."""
-    keys = ("allow_long", "exit_mode", "sma_period", "basket_size", "deriv_mode")
+    keys = ("regime_mode", "exit_mode", "rank_mode", "long_mode")
     return sum(1 for k in keys if a.get(k) != b.get(k))
 
 
@@ -730,13 +832,17 @@ def run_strict_walk_forward(
                 "dsr": {},
             }
 
-    grid = _candidate_grid(has_deriv_data=has_deriv_data)
+    grid = _candidate_grid()
     base_template = es.StrategyConfig(
         start_date=start_date,
         archived_only=archived_only,
         allow_long=True,
         allow_short=True,
         basket_size=6,
+        sma_period=60,
+        mh_fast_sma=30,
+        mh_med_sma=60,
+        mh_slow_sma=120,
         use_skew_filter=False,
         use_vol_filter=False,
         use_btc_move_filter=False,
@@ -757,50 +863,29 @@ def run_strict_walk_forward(
     )
 
     def _build_cfg(params: dict, s_dt: str, e_dt: str) -> es.StrategyConfig:
-        em = params["exit_mode"]
-        dm = params.get("deriv_mode", "none")
-        deriv_kwargs = {}
-        if dm == "long_funding_30":
-            deriv_kwargs = {
-                "use_long_funding_filter": True,
-                "max_long_funding_3d_ann": 0.30,
-            }
-        elif dm == "funding_whale_oi":
-            deriv_kwargs = {
-                "use_long_funding_filter": True,
-                "max_long_funding_3d_ann": 0.30,
-                "use_whale_retail_div_filter": True,
-                "whale_retail_div_z": 0.0,
-                "use_oi_crowding_filter": True,
-                "oi_crowding_z": 1.5,
-            }
-        if em == "pure_regime_cat4":
-            return replace(
-                base_template,
-                start_date=s_dt,
-                end_date=e_dt,
-                entry_mode=params["entry_mode"],
-                allow_long=params["allow_long"],
-                allow_short=True,
-                exit_mode="atr_trailing",
-                atr_mult=4.0,
-                sma_period=params["sma_period"],
-                alt_rank_window=params["alt_rank_window"],
-                basket_size=params["basket_size"],
-                **deriv_kwargs,
-            )
+        rm = params["regime_mode"]
+        rk = params["rank_mode"]
+        lm = params["long_mode"]
+        if rm == "regime_3state":
+            reg_kw = {"entry_mode": "regime_3state"}
+        elif rm == "mh_secular":
+            reg_kw = {"entry_mode": "multi_horizon", "mh_require_all_three": False, "mh_secular_gate": True}
+        else:
+            reg_kw = {"entry_mode": "multi_horizon", "mh_require_all_three": True, "mh_secular_gate": True}
+
+        if rk == "risk_adj_30d":
+            rk_kw = {"alt_rank_window": 30, "alt_rank_mode": "risk_adj"}
+        else:
+            rk_kw = {"alt_rank_window": 14, "alt_rank_mode": "raw"}
+
         return replace(
             base_template,
             start_date=s_dt,
             end_date=e_dt,
-            entry_mode=params["entry_mode"],
-            allow_long=params["allow_long"],
-            allow_short=True,
-            exit_mode=em,
-            sma_period=params["sma_period"],
-            alt_rank_window=params["alt_rank_window"],
-            basket_size=params["basket_size"],
-            **deriv_kwargs,
+            exit_mode=params["exit_mode"],
+            long_btc_only=(lm == "btc"),
+            **reg_kw,
+            **rk_kw,
         )
 
     fold_summaries: List[dict] = []
@@ -861,11 +946,10 @@ def run_strict_walk_forward(
                 "fold": fold_num,
                 "train_window": f"{train_start} -> {train_end}",
                 "test_window": f"{test_start} -> {test_end}",
-                "chosen_sides": "Long+Short" if p["allow_long"] else "Short-Only",
+                "chosen_regime": p["regime_mode"],
                 "chosen_exit": p["exit_mode"],
-                "chosen_sma": p["sma_period"],
-                "chosen_basket": p["basket_size"],
-                "chosen_deriv": p.get("deriv_mode", "none"),
+                "chosen_rank": p["rank_mode"],
+                "chosen_long": p["long_mode"],
                 "train_sharpe": round(chosen["train_sharpe"], 2),
                 "train_robust_score": chosen["robust_train_score"],
                 "train_return_pct": round(chosen["train_return_pct"], 2),
@@ -877,11 +961,9 @@ def run_strict_walk_forward(
                 "oos_win_rate_pct": ps_oos["win_rate_pct"],
             }
         )
-        sides_lbl = "L+S" if p["allow_long"] else "S-Only"
-        deriv_lbl = p.get("deriv_mode", "none")
         print(
             f"  WF Fold {fold_num} [{test_start}..{test_end}] | "
-            f"Selected: {sides_lbl:<6s} {p['exit_mode']:<24s} SMA={p['sma_period']:<2d} K={p['basket_size']:<2d} D={deriv_lbl:<16s} | "
+            f"Selected: {p['regime_mode']:<14s} {p['exit_mode']:<24s} {p['rank_mode']:<12s} Long={p['long_mode']:<4s} | "
             f"Train SR={chosen['train_sharpe']:+.2f} -> OOS Ret={ps_oos['tot_ret_pct']:+.2f}% "
             f"(SR={ps_oos['sharpe']:+.2f}, DD={ps_oos['max_dd_pct']:.1f}%, N={ps_oos['n_trades']})"
         )
@@ -988,8 +1070,9 @@ def run_full_walkforward_suite(
     archived_only: bool = False,
     output_dir: Optional[str] = None,
     skip_walkforward: bool = False,
+    cta_only: bool = False,
 ) -> Dict[str, object]:
-    """Run all studies (Horizons, Tool Selection, Futures Derivatives Ablation, Strict Walk-Forward) and save outputs."""
+    """Run studies (Horizons, Tool Selection, Futures Ablation, Multi-Horizon CTA, Strict Walk-Forward) and save outputs."""
     if data_dir is not None and os.path.exists(os.path.join(data_dir, "prices_usdt_daily.csv")):
         panel = load_panel_from_export_dir(data_dir)
     else:
@@ -1018,39 +1101,50 @@ def run_full_walkforward_suite(
     )
     print("=" * 72)
 
-    base_cfg = es.StrategyConfig(
-        start_date=start_date,
-        end_date=end_date,
-        archived_only=archived_only,
-        allow_long=False,
-        allow_short=True,
-        basket_size=3,
-        use_skew_filter=False,
-        use_hourly_stops=has_1h,
-        use_funding_pnl=has_funding,
-    )
+    horizon_df = pd.DataFrame()
+    tools_df = pd.DataFrame()
+    futures_df = pd.DataFrame()
 
-    print("\n[1/4] Running Altcoin Ranking Horizon Sweep (3d / 7d / 14d / 21d / 30d)...")
-    horizon_df = run_horizon_sweep(panel, base_cfg)
-    print(horizon_df.to_string(index=False))
+    if not cta_only:
+        base_cfg = es.StrategyConfig(
+            start_date=start_date,
+            end_date=end_date,
+            archived_only=archived_only,
+            allow_long=False,
+            allow_short=True,
+            basket_size=3,
+            use_skew_filter=False,
+            use_hourly_stops=has_1h,
+            use_funding_pnl=has_funding,
+        )
 
-    print("\n[2/4] Running Isolated Tool Selection Study (vs Passive Benchmarks)...")
-    tools_df, _ = run_tool_selection_study(
+        print("\n[1/5] Running Altcoin Ranking Horizon Sweep (3d / 7d / 14d / 21d / 30d)...")
+        horizon_df = run_horizon_sweep(panel, base_cfg)
+        print(horizon_df.to_string(index=False))
+
+        print("\n[2/5] Running Isolated Tool Selection Study (vs Passive Benchmarks)...")
+        tools_df, _ = run_tool_selection_study(
+            panel, start_date=start_date, end_date=end_date, archived_only=archived_only
+        )
+        print(tools_df.to_string(index=False))
+
+        print("\n[3/5] Running Futures Derivatives Ablation (Crowded-Long Funding, Whales, Retails, OI)...")
+        futures_df = run_futures_derivatives_ablation(
+            panel, start_date=start_date, end_date=end_date, archived_only=archived_only
+        )
+        print(futures_df.to_string(index=False))
+
+    print("\n[4/5] Running Multi-Horizon CTA Consensus & Risk-Adjusted Momentum Study (M0..M10, common dates)...")
+    cta_df = run_multi_horizon_cta_study(
         panel, start_date=start_date, end_date=end_date, archived_only=archived_only
     )
-    print(tools_df.to_string(index=False))
+    print(cta_df.to_string(index=False))
 
-    print("\n[3/4] Running Futures Derivatives Ablation (Crowded-Long Funding, Whales, Retails, OI)...")
-    futures_df = run_futures_derivatives_ablation(
-        panel, start_date=start_date, end_date=end_date, archived_only=archived_only
-    )
-    print(futures_df.to_string(index=False))
-
-    if skip_walkforward:
+    if skip_walkforward or cta_only:
         wf_res: Dict[str, object] = {"skipped": True, "oos_stats": {}, "oos_benchmark_stats": {}, "dsr": {}}
-        print("\n[4/4] Walk-Forward skipped (--skip-walkforward).")
+        print("\n[5/5] Walk-Forward skipped.")
     else:
-        print("\n[4/4] Running Strict Chronological Walk-Forward Parameter Selection (Blind OOS)...")
+        print("\n[5/5] Running Strict Chronological Walk-Forward Parameter Selection (24-config CTA Grid, Blind OOS)...")
         wf_res = run_strict_walk_forward(
             panel, start_date=start_date, end_date=end_date, archived_only=archived_only
         )
@@ -1064,9 +1158,14 @@ def run_full_walkforward_suite(
         output_dir = os.path.join(project_root, "data", "crypto", "backtest_results", f"walkforward_{suffix}")
     os.makedirs(output_dir, exist_ok=True)
 
-    horizon_df.to_csv(os.path.join(output_dir, "horizon_sweep.csv"), index=False)
-    tools_df.to_csv(os.path.join(output_dir, "tool_selection.csv"), index=False)
-    futures_df.to_csv(os.path.join(output_dir, "futures_ablation.csv"), index=False)
+    if not horizon_df.empty:
+        horizon_df.to_csv(os.path.join(output_dir, "horizon_sweep.csv"), index=False)
+    if not tools_df.empty:
+        tools_df.to_csv(os.path.join(output_dir, "tool_selection.csv"), index=False)
+    if not futures_df.empty:
+        futures_df.to_csv(os.path.join(output_dir, "futures_ablation.csv"), index=False)
+    if not cta_df.empty:
+        cta_df.to_csv(os.path.join(output_dir, "multi_horizon_cta.csv"), index=False)
     if isinstance(wf_res.get("folds_df"), pd.DataFrame) and not wf_res["folds_df"].empty:
         wf_res["folds_df"].to_csv(os.path.join(output_dir, "walkforward_folds.csv"), index=False)
     if isinstance(wf_res.get("oos_equity_df"), pd.DataFrame) and not wf_res["oos_equity_df"].empty:
@@ -1089,25 +1188,27 @@ def run_full_walkforward_suite(
     with open(os.path.join(output_dir, "walkforward_summary.json"), "w", encoding="utf-8") as f:
         json.dump(summary_payload, f, indent=2, default=str)
 
-    print(f"\nSaved Walk-Forward & Tool Selection suite to: {output_dir}")
+    print(f"\nSaved Research suite to: {output_dir}")
     return {
         "horizon_df": horizon_df,
         "tools_df": tools_df,
         "futures_df": futures_df,
+        "cta_df": cta_df,
         "walkforward": wf_res,
         "output_dir": output_dir,
     }
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Horizon Extension, Tool Selection & Strict Walk-Forward Suite")
+    parser = argparse.ArgumentParser(description="Horizon Extension, Tool Selection, Multi-Horizon CTA & Strict Walk-Forward Suite")
     parser.add_argument("--data-dir", default=None, help="Optional path to daily data/crypto directory")
     parser.add_argument("--hourly-dir", default=None, help="Optional path to data/crypto_1h/ALT_USDT")
     parser.add_argument("--futures-dir", default=None, help="Optional path to data/crypto_futures")
     parser.add_argument("--start-date", default="2023-01-01")
     parser.add_argument("--end-date", default=None)
     parser.add_argument("--archived-only", action="store_true")
-    parser.add_argument("--skip-walkforward", action="store_true", help="Run only Horizons, Tool Selection & Futures Ablation (fast ~2 min)")
+    parser.add_argument("--skip-walkforward", action="store_true", help="Run all ablations without Walk-Forward")
+    parser.add_argument("--cta-only", action="store_true", help="Run ONLY the Multi-Horizon CTA M0..M10 study (fast ~45s)")
     parser.add_argument("--output-dir", default=None)
     args = parser.parse_args()
 
@@ -1120,6 +1221,7 @@ def main():
         archived_only=args.archived_only,
         output_dir=args.output_dir,
         skip_walkforward=args.skip_walkforward,
+        cta_only=args.cta_only,
     )
 
 

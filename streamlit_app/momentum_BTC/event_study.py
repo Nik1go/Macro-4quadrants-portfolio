@@ -58,10 +58,15 @@ class StrategyConfig:
     use_alt_ranking: bool = True
 
     # Entry window & threshold parameters
-    entry_mode: str = "impulse"  # "impulse", "donchian", "dual_sma", "regime_3state"
+    entry_mode: str = "impulse"  # "impulse", "donchian", "dual_sma", "regime_3state", "multi_horizon"
     donchian_window: int = 20
     sma_period: int = 50
     alt_btc_sma_period: Optional[int] = None  # Defaults to sma_period if None
+    mh_fast_sma: int = 30
+    mh_med_sma: int = 60
+    mh_slow_sma: int = 120
+    mh_require_all_three: bool = False  # True = strict 3/3 only; False = 3/3 (100%) and 2/3 (50%)
+    mh_secular_gate: bool = True  # Require slow SMA agreement for 2/3 signals (blocks bull-dip shorts)
     roll_lookback: int = 120
     skew_window: int = 120
     skew_thresh: float = 0.15
@@ -71,9 +76,11 @@ class StrategyConfig:
     btc_confirm_days: int = 2
     alt_btc_confirm_days: int = 2
     alt_rank_window: int = 3
+    alt_rank_mode: str = "raw"  # "raw" (pct_change) or "risk_adj" (return / realized vol = Sharpe rank)
+    long_btc_only: bool = False  # If True, Bull regime allocates directly to Long BTCUSDT instead of alts
 
     # Exit parameters (multi-slot portfolio simulation)
-    exit_mode: str = "atr_trailing"  # "atr_trailing", "catastrophe_plus_regime", "daily_swing_invalidation", "alt_btc_invalidation"
+    exit_mode: str = "atr_trailing"  # "atr_trailing", "catastrophe_plus_regime", "asymmetric_structural", "daily_swing_invalidation", "alt_btc_invalidation"
     use_atr_stop: bool = True
     use_hourly_stops: bool = True  # Replay exact 1H bars chronologically when data/crypto_1h exists
     atr_period: int = 14
@@ -129,7 +136,8 @@ class StrategyConfig:
 
     def max_warmup_bars(self) -> int:
         """Minimum historical bars needed before `start_date` to initialize all windows."""
-        w_sma = max(int(self.sma_period), self.effective_alt_btc_sma(), int(self.donchian_window)) + max(
+        mh_max = max(int(self.mh_fast_sma), int(self.mh_med_sma), int(self.mh_slow_sma)) if self.entry_mode == "multi_horizon" else 0
+        w_sma = max(int(self.sma_period), self.effective_alt_btc_sma(), int(self.donchian_window), mh_max) + max(
             self.effective_btc_confirm(), self.effective_alt_btc_confirm(), int(self.btc_exit_confirm_days)
         )
         w_roll = int(self.btc_ret_window) + max(int(self.roll_lookback), int(self.skew_window))
@@ -756,6 +764,42 @@ def _precompute_indicators_for_config(panel: MarketPanel, cfg: StrategyConfig) -
     btc_exit_bull = _consecutive_true((btc_close < btc_sma) | (btc_sma_fast < btc_sma), cfg.btc_exit_confirm_days)
     btc_exit_bear = _consecutive_true((btc_close > btc_sma) | (btc_sma_fast > btc_sma), cfg.btc_exit_confirm_days)
 
+    # Multi-Horizon CTA Consensus (Fast / Medium / Slow SMA agreement -> scaled exposure 0.0 / 0.5 / 1.0)
+    mh_f = max(5, int(cfg.mh_fast_sma))
+    mh_m = max(mh_f + 5, int(cfg.mh_med_sma))
+    mh_s = max(mh_m + 5, int(cfg.mh_slow_sma))
+    sma_mh_f = btc_close.rolling(mh_f, min_periods=mh_f).mean()
+    sma_mh_m = btc_close.rolling(mh_m, min_periods=mh_m).mean()
+    sma_mh_s = btc_close.rolling(mh_s, min_periods=mh_s).mean()
+    ab_f = (btc_close > sma_mh_f).fillna(False)
+    ab_m = (btc_close > sma_mh_m).fillna(False)
+    ab_s = (btc_close > sma_mh_s).fillna(False)
+    valid_mh = sma_mh_s.notna()
+    bull_votes = (ab_f.astype(int) + ab_m.astype(int) + ab_s.astype(int)).where(valid_mh, 0)
+    bear_votes = ((~ab_f).astype(int) + (~ab_m).astype(int) + (~ab_s).astype(int)).where(valid_mh, 0)
+
+    c_in = cfg.effective_btc_confirm()
+    mh_bull_3 = _consecutive_true(bull_votes == 3, c_in)
+    mh_bear_3 = _consecutive_true(bear_votes == 3, c_in)
+    if cfg.mh_require_all_three:
+        mh_bull_2 = pd.Series(False, index=panel.dates)
+        mh_bear_2 = pd.Series(False, index=panel.dates)
+    else:
+        b2_cond = (bull_votes >= 2) & (ab_s if cfg.mh_secular_gate else True)
+        s2_cond = (bear_votes >= 2) & ((~ab_s) if cfg.mh_secular_gate else True)
+        mh_bull_2 = _consecutive_true(b2_cond, c_in)
+        mh_bear_2 = _consecutive_true(s2_cond, c_in)
+
+    mh_bull_scale = pd.Series(0.0, index=panel.dates)
+    mh_bull_scale = mh_bull_scale.where(~mh_bull_2, 0.5)
+    mh_bull_scale = mh_bull_scale.where(~mh_bull_3, 1.0)
+    mh_bear_scale = pd.Series(0.0, index=panel.dates)
+    mh_bear_scale = mh_bear_scale.where(~mh_bear_2, 0.5)
+    mh_bear_scale = mh_bear_scale.where(~mh_bear_3, 1.0)
+
+    mh_exit_bull = _consecutive_true(mh_bull_scale <= 0.0, cfg.btc_exit_confirm_days)
+    mh_exit_bear = _consecutive_true(mh_bear_scale <= 0.0, cfg.btc_exit_confirm_days)
+
     don_w = max(5, int(cfg.donchian_window))
     btc_donchian_low = panel.usdt_low["BTCUSDT"].rolling(don_w, min_periods=don_w).min().shift(1)
     btc_donchian_high = panel.usdt_high["BTCUSDT"].rolling(don_w, min_periods=don_w).max().shift(1)
@@ -777,13 +821,21 @@ def _precompute_indicators_for_config(panel: MarketPanel, cfg: StrategyConfig) -
         alt_btc_above = pd.DataFrame(index=panel.dates)
         alt_btc_below = pd.DataFrame(index=panel.dates)
 
-    alt_cols = [c for c in usdt_close_ff1.columns if c != "BTCUSDT"]
-    alt_rank_ret = usdt_close_ff1[alt_cols].pct_change(int(cfg.alt_rank_window), fill_method=None)
-    alt_rank_ret = alt_rank_ret.where(panel.fresh_usdt[alt_cols])
+    all_cols = list(usdt_close_ff1.columns)
+    alt_cols = [c for c in all_cols if c != "BTCUSDT"]
+    rk_w = max(1, int(cfg.alt_rank_window))
+    raw_alt_rank = usdt_close_ff1[alt_cols].pct_change(rk_w, fill_method=None)
+    daily_ret_all = usdt_close_ff1[all_cols].pct_change(1, fill_method=None).where(panel.fresh_usdt[all_cols])
+    daily_ret = daily_ret_all[alt_cols]
 
-    daily_ret = usdt_close_ff1[alt_cols].pct_change(1, fill_method=None).where(panel.fresh_usdt[alt_cols])
+    if cfg.alt_rank_mode == "risk_adj":
+        rk_vol = daily_ret.rolling(max(5, rk_w), min_periods=max(5, rk_w // 2)).std() * np.sqrt(float(rk_w))
+        alt_rank_ret = (raw_alt_rank / rk_vol.where(rk_vol > 1e-6)).where(panel.fresh_usdt[alt_cols])
+    else:
+        alt_rank_ret = raw_alt_rank.where(panel.fresh_usdt[alt_cols])
+
     vt_w = max(5, int(cfg.vol_target_window))
-    alt_ann_vol = daily_ret.rolling(vt_w, min_periods=max(5, vt_w // 2)).std() * np.sqrt(365.0)
+    alt_ann_vol = daily_ret_all.rolling(vt_w, min_periods=max(5, vt_w // 2)).std() * np.sqrt(365.0)
 
     # Optional 3-day rolling annualized funding rate (positive = Longs pay Shorts)
     if panel.funding_daily is not None and not panel.funding_daily.empty:
@@ -830,10 +882,10 @@ def _precompute_indicators_for_config(panel: MarketPanel, cfg: StrategyConfig) -
     else:
         whale_retail_div_z = pd.DataFrame(index=panel.dates)
 
-    # ATR and Daily Swing High/Low (for structural daily-close invalidation) on USDT pairs
-    prev_c = usdt_close_ff1[alt_cols].shift(1)
-    h_df = panel.usdt_high[alt_cols]
-    l_df = panel.usdt_low[alt_cols]
+    # ATR and Daily Swing High/Low (for structural daily-close invalidation) on all USDT pairs including BTCUSDT
+    prev_c = usdt_close_ff1[all_cols].shift(1)
+    h_df = panel.usdt_high[all_cols]
+    l_df = panel.usdt_low[all_cols]
     tr1 = (h_df - l_df).abs()
     tr2 = (h_df - prev_c).abs()
     tr3 = (l_df - prev_c).abs()
@@ -859,6 +911,10 @@ def _precompute_indicators_for_config(panel: MarketPanel, cfg: StrategyConfig) -
         "btc_regime_bear": btc_regime_bear,
         "btc_exit_bull": btc_exit_bull,
         "btc_exit_bear": btc_exit_bear,
+        "mh_bull_scale": mh_bull_scale,
+        "mh_bear_scale": mh_bear_scale,
+        "mh_exit_bull": mh_exit_bull,
+        "mh_exit_bear": mh_exit_bear,
         "btc_donchian_breakdown": btc_donchian_breakdown,
         "btc_donchian_breakout": btc_donchian_breakout,
         "btc_above_exit": btc_above_exit,
@@ -1049,9 +1105,14 @@ def run_event_and_portfolio_study(
                     if open_pos["streak"] >= int(cfg.streak_limit):
                         exit_reason = "basket_underperf_stop"
 
-                # BTC trend / 3-state regime exit
+                # BTC trend / 3-state / multi-horizon consensus regime exit
                 if exit_reason is None and cfg.use_btc_trend_exit:
-                    if cfg.entry_mode == "regime_3state":
+                    if cfg.entry_mode == "multi_horizon":
+                        if pside == "long" and bool(ind["mh_exit_bull"].at[sig_dt]):
+                            exit_reason = "btc_regime_exit"
+                        elif pside == "short" and bool(ind["mh_exit_bear"].at[sig_dt]):
+                            exit_reason = "btc_regime_exit"
+                    elif cfg.entry_mode == "regime_3state":
                         if pside == "long" and bool(ind["btc_exit_bull"].at[sig_dt]):
                             exit_reason = "btc_regime_exit"
                         elif pside == "short" and bool(ind["btc_exit_bear"].at[sig_dt]):
@@ -1063,11 +1124,16 @@ def run_event_and_portfolio_study(
                             exit_reason = "btc_trend_stop"
 
                 # Structural daily-close invalidation modes (immune to 1H intraday wicks!)
-                if exit_reason is None and cfg.exit_mode in ("catastrophe_plus_regime", "alt_btc_invalidation"):
+                if exit_reason is None and cfg.exit_mode in ("catastrophe_plus_regime", "alt_btc_invalidation", "asymmetric_structural"):
                     bsym_pos = psym[:-4] + "BTC"
                     if pside == "short" and bsym_pos in ind["alt_btc_above"].columns and bool(ind["alt_btc_above"].at[sig_dt, bsym_pos]):
                         exit_reason = "alt_btc_invalidation"
-                    elif pside == "long" and bsym_pos in ind["alt_btc_below"].columns and bool(ind["alt_btc_below"].at[sig_dt, bsym_pos]):
+                    elif (
+                        pside == "long"
+                        and cfg.exit_mode != "asymmetric_structural"
+                        and bsym_pos in ind["alt_btc_below"].columns
+                        and bool(ind["alt_btc_below"].at[sig_dt, bsym_pos])
+                    ):
                         exit_reason = "alt_btc_invalidation"
 
                 if exit_reason is None and cfg.exit_mode == "daily_swing_invalidation":
@@ -1131,9 +1197,14 @@ def run_event_and_portfolio_study(
                 vol_pass = bool(ind["btc_vol_ok"].at[sig_dt]) if cfg.use_vol_filter else True
 
                 for candidate_side in allowed_sides:
+                    regime_scale = 1.0
                     if candidate_side == "long":
                         skew_pass = (btc_sk > float(cfg.skew_thresh)) if cfg.use_skew_filter else True
-                        if cfg.entry_mode == "donchian":
+                        if cfg.entry_mode == "multi_horizon":
+                            move_pass = True
+                            regime_scale = float(ind["mh_bull_scale"].at[sig_dt])
+                            trend_pass = regime_scale > 0.0
+                        elif cfg.entry_mode == "donchian":
                             move_pass = bool(ind["btc_donchian_breakout"].at[sig_dt])
                             trend_pass = bool(ind["btc_above_confirm"].at[sig_dt]) if cfg.use_btc_trend_filter else True
                         elif cfg.entry_mode == "dual_sma":
@@ -1147,7 +1218,11 @@ def run_event_and_portfolio_study(
                             trend_pass = bool(ind["btc_above_confirm"].at[sig_dt]) if cfg.use_btc_trend_filter else True
                     else:
                         skew_pass = (btc_sk < -float(cfg.skew_thresh)) if cfg.use_skew_filter else True
-                        if cfg.entry_mode == "donchian":
+                        if cfg.entry_mode == "multi_horizon":
+                            move_pass = True
+                            regime_scale = float(ind["mh_bear_scale"].at[sig_dt])
+                            trend_pass = regime_scale > 0.0
+                        elif cfg.entry_mode == "donchian":
                             move_pass = bool(ind["btc_donchian_breakdown"].at[sig_dt])
                             trend_pass = bool(ind["btc_below_confirm"].at[sig_dt]) if cfg.use_btc_trend_filter else True
                         elif cfg.entry_mode == "dual_sma":
@@ -1175,78 +1250,83 @@ def run_event_and_portfolio_study(
                         ):
                             continue
 
+                    is_btc_only_long = bool(cfg.long_btc_only and candidate_side == "long")
                     eligible = []
-                    for sym in active_univ:
-                        if not bool(panel.fresh_usdt.at[sig_dt, sym]) or not bool(panel.fresh_usdt.at[exec_dt, sym]):
-                            continue
-                        if cfg.use_alt_btc_filter:
-                            bsym = sym[:-4] + "BTC"
-                            if candidate_side == "long":
-                                if bsym not in ind["alt_btc_above"].columns or not bool(ind["alt_btc_above"].at[sig_dt, bsym]):
-                                    continue
-                            else:
-                                if bsym not in ind["alt_btc_below"].columns or not bool(ind["alt_btc_below"].at[sig_dt, bsym]):
-                                    continue
-
-                        # Funding Rate filters (Shorts: avoid crowded negative funding; Longs: avoid crowded positive funding bleed)
-                        f3_ann = (
-                            ind["funding_3d_ann"].at[sig_dt, sym]
-                            if (not ind["funding_3d_ann"].empty and sym in ind["funding_3d_ann"].columns and sig_dt in ind["funding_3d_ann"].index)
-                            else np.nan
-                        )
-                        if cfg.use_funding_filter and candidate_side == "short":
-                            if pd.notna(f3_ann) and float(f3_ann) < float(cfg.min_short_funding_3d_ann):
+                    if is_btc_only_long:
+                        if bool(panel.fresh_usdt.at[sig_dt, "BTCUSDT"]) and bool(panel.fresh_usdt.at[exec_dt, "BTCUSDT"]):
+                            eligible.append(("BTCUSDT", float(btc_r) if pd.notna(btc_r) else 0.0))
+                    else:
+                        for sym in active_univ:
+                            if not bool(panel.fresh_usdt.at[sig_dt, sym]) or not bool(panel.fresh_usdt.at[exec_dt, sym]):
                                 continue
-                        if cfg.use_long_funding_filter and candidate_side == "long":
-                            if pd.notna(f3_ann) and float(f3_ann) > float(cfg.max_long_funding_3d_ann):
+                            if cfg.use_alt_btc_filter:
+                                bsym = sym[:-4] + "BTC"
+                                if candidate_side == "long":
+                                    if bsym not in ind["alt_btc_above"].columns or not bool(ind["alt_btc_above"].at[sig_dt, bsym]):
+                                        continue
+                                else:
+                                    if bsym not in ind["alt_btc_below"].columns or not bool(ind["alt_btc_below"].at[sig_dt, bsym]):
+                                        continue
+
+                            # Funding Rate filters (Shorts: avoid crowded negative funding; Longs: avoid crowded positive funding bleed)
+                            f3_ann = (
+                                ind["funding_3d_ann"].at[sig_dt, sym]
+                                if (not ind["funding_3d_ann"].empty and sym in ind["funding_3d_ann"].columns and sig_dt in ind["funding_3d_ann"].index)
+                                else np.nan
+                            )
+                            if cfg.use_funding_filter and candidate_side == "short":
+                                if pd.notna(f3_ann) and float(f3_ann) < float(cfg.min_short_funding_3d_ann):
+                                    continue
+                            if cfg.use_long_funding_filter and candidate_side == "long":
+                                if pd.notna(f3_ann) and float(f3_ann) > float(cfg.max_long_funding_3d_ann):
+                                    continue
+
+                            # Hypothesis A: Retail Contrarian / FOMO filter
+                            if cfg.use_retail_contrarian_filter and not ind["retail_ls_z"].empty and sym in ind["retail_ls_z"].columns:
+                                rz = ind["retail_ls_z"].at[sig_dt, sym]
+                                if pd.notna(rz):
+                                    if candidate_side == "long" and float(rz) > float(cfg.retail_crowding_z):
+                                        continue
+                                    if candidate_side == "short" and float(rz) < -float(cfg.retail_crowding_z):
+                                        continue
+
+                            # Hypothesis B: Follow Whales (Top-Trader position L/S ratio z-score)
+                            if cfg.use_whale_follow_filter and not ind["whale_ls_z"].empty and sym in ind["whale_ls_z"].columns:
+                                wz = ind["whale_ls_z"].at[sig_dt, sym]
+                                if pd.notna(wz):
+                                    if candidate_side == "long" and float(wz) < float(cfg.whale_follow_z):
+                                        continue
+                                    if candidate_side == "short" and float(wz) > -float(cfg.whale_follow_z):
+                                        continue
+
+                            # Hypothesis C: Whale vs Retail Divergence (Smart Money vs Crowd)
+                            if cfg.use_whale_retail_div_filter and not ind["whale_retail_div_z"].empty and sym in ind["whale_retail_div_z"].columns:
+                                dz = ind["whale_retail_div_z"].at[sig_dt, sym]
+                                if pd.notna(dz):
+                                    if candidate_side == "long" and float(dz) < float(cfg.whale_retail_div_z):
+                                        continue
+                                    if candidate_side == "short" and float(dz) > -float(cfg.whale_retail_div_z):
+                                        continue
+
+                            # Hypothesis D1: OI Crowding / Liquidation-Cascade Avoidance (High OI + directional funding crowding)
+                            if cfg.use_oi_crowding_filter and not ind["oi_z"].empty and sym in ind["oi_z"].columns:
+                                oz = ind["oi_z"].at[sig_dt, sym]
+                                if pd.notna(oz) and float(oz) > float(cfg.oi_crowding_z) and pd.notna(f3_ann):
+                                    if candidate_side == "long" and float(f3_ann) > 0.10:
+                                        continue
+                                    if candidate_side == "short" and float(f3_ann) < -0.05:
+                                        continue
+
+                            # Hypothesis D2: OI Expansion Trend Confirmation (fresh leverage entering the trend)
+                            if cfg.use_oi_expansion_filter and not ind["oi_chg_7d"].empty and sym in ind["oi_chg_7d"].columns:
+                                oc7 = ind["oi_chg_7d"].at[sig_dt, sym]
+                                if pd.notna(oc7) and float(oc7) < float(cfg.min_oi_chg_7d):
+                                    continue
+
+                            rk_val = ind["alt_rank_ret"].at[sig_dt, sym] if sym in ind["alt_rank_ret"].columns else np.nan
+                            if cfg.use_alt_ranking and pd.isna(rk_val):
                                 continue
-
-                        # Hypothesis A: Retail Contrarian / FOMO filter
-                        if cfg.use_retail_contrarian_filter and not ind["retail_ls_z"].empty and sym in ind["retail_ls_z"].columns:
-                            rz = ind["retail_ls_z"].at[sig_dt, sym]
-                            if pd.notna(rz):
-                                if candidate_side == "long" and float(rz) > float(cfg.retail_crowding_z):
-                                    continue
-                                if candidate_side == "short" and float(rz) < -float(cfg.retail_crowding_z):
-                                    continue
-
-                        # Hypothesis B: Follow Whales (Top-Trader position L/S ratio z-score)
-                        if cfg.use_whale_follow_filter and not ind["whale_ls_z"].empty and sym in ind["whale_ls_z"].columns:
-                            wz = ind["whale_ls_z"].at[sig_dt, sym]
-                            if pd.notna(wz):
-                                if candidate_side == "long" and float(wz) < float(cfg.whale_follow_z):
-                                    continue
-                                if candidate_side == "short" and float(wz) > -float(cfg.whale_follow_z):
-                                    continue
-
-                        # Hypothesis C: Whale vs Retail Divergence (Smart Money vs Crowd)
-                        if cfg.use_whale_retail_div_filter and not ind["whale_retail_div_z"].empty and sym in ind["whale_retail_div_z"].columns:
-                            dz = ind["whale_retail_div_z"].at[sig_dt, sym]
-                            if pd.notna(dz):
-                                if candidate_side == "long" and float(dz) < float(cfg.whale_retail_div_z):
-                                    continue
-                                if candidate_side == "short" and float(dz) > -float(cfg.whale_retail_div_z):
-                                    continue
-
-                        # Hypothesis D1: OI Crowding / Liquidation-Cascade Avoidance (High OI + directional funding crowding)
-                        if cfg.use_oi_crowding_filter and not ind["oi_z"].empty and sym in ind["oi_z"].columns:
-                            oz = ind["oi_z"].at[sig_dt, sym]
-                            if pd.notna(oz) and float(oz) > float(cfg.oi_crowding_z) and pd.notna(f3_ann):
-                                if candidate_side == "long" and float(f3_ann) > 0.10:
-                                    continue
-                                if candidate_side == "short" and float(f3_ann) < -0.05:
-                                    continue
-
-                        # Hypothesis D2: OI Expansion Trend Confirmation (fresh leverage entering the trend)
-                        if cfg.use_oi_expansion_filter and not ind["oi_chg_7d"].empty and sym in ind["oi_chg_7d"].columns:
-                            oc7 = ind["oi_chg_7d"].at[sig_dt, sym]
-                            if pd.notna(oc7) and float(oc7) < float(cfg.min_oi_chg_7d):
-                                continue
-
-                        rk_val = ind["alt_rank_ret"].at[sig_dt, sym] if sym in ind["alt_rank_ret"].columns else np.nan
-                        if cfg.use_alt_ranking and pd.isna(rk_val):
-                            continue
-                        eligible.append((sym, float(rk_val) if pd.notna(rk_val) else 0.0))
+                            eligible.append((sym, float(rk_val) if pd.notna(rk_val) else 0.0))
 
                     if not eligible:
                         continue
@@ -1375,17 +1455,19 @@ def run_event_and_portfolio_study(
 
                     events_records.append(ev_row)
 
-                    # Open positions in available basket slots (equal-weight OR inverse-volatility targeting)
+                    # Open positions in available basket slots (equal-weight OR inverse-volatility targeting, scaled by multi-horizon consensus)
                     if picks_for_pf:
                         cur_pf_eq = equity_cash + sum(p["notional"] for p in open_positions)
-                        base_slot_budget = min(equity_cash / float(free_slots), cur_pf_eq / float(basket_slots))
+                        eff_slots = 1.0 if is_btc_only_long else float(basket_slots)
+                        eff_free = 1.0 if is_btc_only_long else float(free_slots)
+                        base_slot_budget = min(equity_cash / eff_free, (cur_pf_eq / eff_slots) * regime_scale)
                         for psym in picks_for_pf:
                             alloc = base_slot_budget
                             if cfg.use_vol_targeting and psym in ind["alt_ann_vol"].columns and sig_dt in ind["alt_ann_vol"].index:
                                 avol = ind["alt_ann_vol"].at[sig_dt, psym]
                                 if pd.notna(avol) and float(avol) > 0.05:
                                     scalar = min(1.0, float(cfg.target_ann_vol) / float(avol))
-                                    alloc = min(equity_cash, (cur_pf_eq / float(basket_slots)) * scalar)
+                                    alloc = min(equity_cash, (cur_pf_eq / eff_slots) * scalar * regime_scale)
                             if alloc <= 1.0 or alloc > equity_cash + 1e-6:
                                 continue
                             alloc = min(alloc, equity_cash)

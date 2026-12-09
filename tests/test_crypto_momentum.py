@@ -1156,6 +1156,96 @@ class TestHourlyStopsFundingAndWalkForward(unittest.TestCase):
         self.assertIn("delta_ret_pct", ab_df.columns)
         self.assertIn("delta_sharpe", ab_df.columns)
 
+    def test_multi_horizon_secular_gate_risk_adj_rank_and_long_btc(self):
+        import event_study as es
+        import research_walkforward as rwf
+
+        # 260 days: Strong secular BTC uptrend (days 0..170), brief mid-bull pullback (170..200)
+        # where BTC drops below SMA(30) & SMA(60) while STAYING ABOVE SMA(120), then resumes rally (200..260).
+        dates = pd.date_range("2023-06-01", periods=260, freq="D")
+        btc_c = np.concatenate([
+            np.linspace(25000.0, 68000.0, 170),
+            np.linspace(67500.0, 56000.0, 30),  # pulls below SMA30 (~63k) & SMA60 (~60k), stays above SMA120 (~53k)
+            np.linspace(57000.0, 82000.0, 60),
+        ])
+        # STEADYUSDT: smooth trend with low vol; NOISYUSDT: identical endpoint return but huge daily whipsaw
+        steady = np.linspace(50.0, 220.0, 260)
+        rng = np.random.default_rng(123)
+        wiggle = np.sin(np.arange(260) * 1.3) * 0.14
+        noisy = steady * (1.0 + wiggle)
+
+        usdt_close = pd.DataFrame({"BTCUSDT": btc_c, "STEADYUSDT": steady, "NOISYUSDT": noisy}, index=dates)
+        usdt_open = usdt_close.shift(1).bfill()
+        usdt_high = np.maximum(usdt_open, usdt_close) * 1.005
+        usdt_low = np.minimum(usdt_open, usdt_close) * 0.995
+        usdt_qvol = pd.DataFrame({"BTCUSDT": 1e9, "STEADYUSDT": 8e7, "NOISYUSDT": 8e7}, index=dates)
+        fresh_u = pd.DataFrame(True, index=dates, columns=usdt_close.columns)
+        alt_btc = pd.DataFrame({"STEADYBTC": steady / btc_c, "NOISYBTC": noisy / btc_c}, index=dates)
+        fresh_b = pd.DataFrame(True, index=dates, columns=alt_btc.columns)
+
+        panel = es.MarketPanel(
+            dates=dates,
+            usdt_open=usdt_open,
+            usdt_high=usdt_high,
+            usdt_low=usdt_low,
+            usdt_close=usdt_close,
+            usdt_quote_vol=usdt_qvol,
+            fresh_usdt=fresh_u,
+            alt_btc_close=alt_btc,
+            fresh_btc=fresh_b,
+            daily_universe={},
+        )
+
+        # 1) Secular gate blocks counter-trend shorts during the mid-bull dip (days 170..200)
+        cfg_gate = es.StrategyConfig(
+            start_date="2023-11-01",
+            allow_long=True,
+            allow_short=True,
+            entry_mode="multi_horizon",
+            mh_fast_sma=30,
+            mh_med_sma=60,
+            mh_slow_sma=120,
+            mh_secular_gate=True,
+            exit_mode="asymmetric_structural",
+            sma_period=60,
+            alt_rank_window=30,
+            alt_rank_mode="risk_adj",
+            use_vol_filter=False,
+            use_basket_stop=False,
+            use_hourly_stops=False,
+            basket_size=1,
+        )
+        res_gate = es.run_event_and_portfolio_study(panel, cfg_gate, compute_ci=False)
+        self.assertEqual(res_gate["portfolio_stats"]["n_short_trades"], 0)
+        self.assertGreater(res_gate["portfolio_stats"]["n_long_trades"], 0)
+        # Risk-adjusted ranking must pick STEADYUSDT over noisy coin on first slot
+        self.assertEqual(res_gate["trades_df"].iloc[0]["symbol"], "STEADYUSDT")
+
+        # 2) long_btc_only buys BTCUSDT directly in Bull regime
+        cfg_btc = es.StrategyConfig(
+            start_date="2023-11-01",
+            allow_long=True,
+            allow_short=True,
+            entry_mode="multi_horizon",
+            mh_secular_gate=True,
+            long_btc_only=True,
+            exit_mode="catastrophe_plus_regime",
+            sma_period=60,
+            use_vol_filter=False,
+            use_basket_stop=False,
+            use_hourly_stops=False,
+            basket_size=6,
+        )
+        res_btc = es.run_event_and_portfolio_study(panel, cfg_btc, compute_ci=False)
+        self.assertGreater(len(res_btc["trades_df"]), 0)
+        self.assertEqual(set(res_btc["trades_df"]["symbol"]), {"BTCUSDT"})
+
+        # 3) Multi-Horizon CTA study runner returns all 11 rows (M0..M10) with yearly return columns
+        cta_df = rwf.run_multi_horizon_cta_study(panel, start_date="2023-11-01")
+        self.assertEqual(len(cta_df), 11)
+        self.assertIn("delta_sharpe", cta_df.columns)
+        self.assertIn("ret_2024", cta_df.columns)
+
 
 if __name__ == "__main__":
     unittest.main()
