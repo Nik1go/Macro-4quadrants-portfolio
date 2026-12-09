@@ -869,6 +869,137 @@ class TestHourlyStopsFundingAndWalkForward(unittest.TestCase):
         self.assertGreater(dsr_1["dsr_probability"], dsr_100["dsr_probability"])
         self.assertGreater(dsr_100["expected_max_noise_sharpe"], 0.0)
 
+    def test_vision_1d_parser_and_zero_survivorship_universe_builder(self):
+        import backfill_vision_universe as bvu
+        import event_study as es
+
+        # 1) Parse both millisecond and post-2025 microsecond Vision 1D rows
+        t1_ms = int(pd.Timestamp("2022-05-01", tz="UTC").timestamp() * 1000)
+        t2_us = int(pd.Timestamp("2025-02-01", tz="UTC").timestamp() * 1_000_000)
+        csv_text = (
+            f"{t1_ms},80.0,85.0,75.0,78.0,100000.0,{t1_ms + 86399999},7800000.0,10,0,0,0\n"
+            f"{t2_us},10.0,11.0,9.5,10.5,50000.0,{t2_us + 86399999000},525000.0,10,0,0,0\n"
+        ).encode("utf-8")
+        parsed = bvu.parse_vision_1d_csv_bytes(csv_text, max_closed_date=pd.Timestamp("2025-02-10"))
+        self.assertEqual(len(parsed), 2)
+        self.assertEqual(parsed["date"].iloc[0], pd.Timestamp("2022-05-01"))
+        self.assertEqual(parsed["date"].iloc[1], pd.Timestamp("2025-02-01"))
+        self.assertFalse(bvu.is_eligible_alt_usdt("USDCUSDT"))
+        self.assertFalse(bvu.is_eligible_alt_usdt("BTCUPUSDT"))
+        self.assertTrue(bvu.is_eligible_alt_usdt("LUNAUSDT"))
+
+        # 2) Build zero-survivorship universe including a delisted coin without ALT_BTC CSV
+        with tempfile.TemporaryDirectory() as tmp:
+            alt_u = os.path.join(tmp, "ALT_USDT")
+            alt_b = os.path.join(tmp, "ALT_BTC")
+            os.makedirs(alt_u, exist_ok=True)
+            os.makedirs(alt_b, exist_ok=True)
+
+            dates = pd.date_range("2022-04-01", periods=35, freq="D")
+            pd.DataFrame({
+                "date": dates.strftime("%Y-%m-%d"),
+                "open": 40000.0, "high": 41000.0, "low": 39000.0, "close": 40000.0,
+                "volume": 50000.0, "quote_volume": 2e9,
+            }).to_csv(os.path.join(alt_u, "BTCUSDT.csv"), index=False)
+            pd.DataFrame({
+                "date": dates.strftime("%Y-%m-%d"),
+                "open": 80.0, "high": 82.0, "low": 78.0, "close": 80.0,
+                "volume": 2e6, "quote_volume": 1.6e8,
+            }).to_csv(os.path.join(alt_u, "LUNAUSDT.csv"), index=False)
+
+            vis_univ = bvu.build_vision_historical_universe(data_root=tmp, top_n=5, vol_window=15, min_active_days_in_window=5)
+            self.assertIn("2022-04-20", vis_univ)
+            self.assertIn("LUNAUSDT", vis_univ["2022-04-20"]["usdt_symbols"])
+
+            # Load panel -> synthetic LUNABTC must be created automatically and source tagged vision_reconstructed
+            panel = es.load_market_panel(data_root=tmp)
+            self.assertIn("LUNABTC", panel.alt_btc_close.columns)
+            u_map, _ = es.build_point_in_time_universes(panel, pd.DatetimeIndex([pd.Timestamp("2022-04-20")]), top_n=5)
+            syms, src = u_map[pd.Timestamp("2022-04-20")]
+            self.assertIn("LUNAUSDT", syms)
+            self.assertEqual(src, "vision_reconstructed")
+
+    def test_vision_futures_metrics_parser_resamples_5m_to_1h(self):
+        import futures_data_fetcher as fdf
+
+        csv_bytes = (
+            "create_time,symbol,sum_open_interest,sum_open_interest_value,"
+            "count_toptrader_long_short_ratio,sum_toptrader_long_short_ratio,"
+            "count_long_short_ratio,sum_taker_long_short_vol_ratio\n"
+            "2024-03-01 00:05:00,BTCUSDT,80000,5000000000,1.25,1.40,1.60,0.95\n"
+            "2024-03-01 00:55:00,BTCUSDT,81000,5100000000,1.30,1.45,1.55,1.10\n"
+            "2024-03-01 01:05:00,BTCUSDT,82000,5200000000,1.35,1.50,1.50,1.05\n"
+        ).encode("utf-8")
+        out = fdf.parse_vision_metrics_csv_bytes(csv_bytes)
+        self.assertEqual(len(out), 2)
+        self.assertEqual(out["timestamp"].iloc[0], pd.Timestamp("2024-03-01 00:00:00"))
+        # Hour-end reading (00:55) wins for 00:00 bucket
+        self.assertAlmostEqual(float(out["open_interest"].iloc[0]), 81000.0)
+        self.assertAlmostEqual(float(out["top_trader_position_ls_ratio"].iloc[0]), 1.45)
+        self.assertAlmostEqual(float(out["global_account_ls_ratio"].iloc[0]), 1.55)
+
+    def test_3state_long_short_regime_and_structural_exit_invalidations(self):
+        import event_study as es
+
+        # 200 days: Bull trend (days 0..100) -> Bear trend (days 100..200)
+        dates = pd.date_range("2024-01-01", periods=200, freq="D")
+        btc_c = np.concatenate([
+            np.linspace(40000, 75000, 100),
+            np.linspace(74000, 42000, 100),
+        ])
+        # Alt outperforms BTC in Bull (high beta) and underperforms BTC in Bear
+        alt_c = np.concatenate([
+            np.linspace(50, 160, 100),
+            np.linspace(155, 45, 100),
+        ])
+
+        usdt_close = pd.DataFrame({"BTCUSDT": btc_c, "SOLUSDT": alt_c}, index=dates)
+        usdt_open = usdt_close.shift(1).bfill()
+        usdt_high = np.maximum(usdt_open, usdt_close) * 1.005
+        usdt_low = np.minimum(usdt_open, usdt_close) * 0.995
+        usdt_qvol = pd.DataFrame({"BTCUSDT": 1e9, "SOLUSDT": 1e8}, index=dates)
+        fresh_u = pd.DataFrame(True, index=dates, columns=usdt_close.columns)
+        alt_btc = pd.DataFrame({"SOLBTC": alt_c / btc_c}, index=dates)
+        fresh_b = pd.DataFrame(True, index=dates, columns=alt_btc.columns)
+
+        panel = es.MarketPanel(
+            dates=dates,
+            usdt_open=usdt_open,
+            usdt_high=usdt_high,
+            usdt_low=usdt_low,
+            usdt_close=usdt_close,
+            usdt_quote_vol=usdt_qvol,
+            fresh_usdt=fresh_u,
+            alt_btc_close=alt_btc,
+            fresh_btc=fresh_b,
+            daily_universe={},
+        )
+
+        cfg = es.StrategyConfig(
+            start_date="2024-02-20",
+            allow_long=True,
+            allow_short=True,
+            entry_mode="regime_3state",
+            exit_mode="daily_swing_invalidation",
+            swing_exit_window=10,
+            sma_period=30,
+            roll_lookback=30,
+            skew_window=30,
+            use_vol_filter=False,
+            use_basket_stop=False,
+            use_vol_targeting=True,
+            target_ann_vol=0.50,
+            use_hourly_stops=False,
+            basket_size=2,
+        )
+        res = es.run_event_and_portfolio_study(panel, cfg, compute_ci=False)
+        tdf = res["trades_df"]
+        self.assertGreater(len(tdf), 0)
+        # Must capture BOTH Long leg during bull regime AND Short leg during bear regime
+        self.assertIn("long", set(tdf["side"]))
+        self.assertIn("short", set(tdf["side"]))
+        self.assertGreater(res["portfolio_stats"]["tot_ret_pct"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

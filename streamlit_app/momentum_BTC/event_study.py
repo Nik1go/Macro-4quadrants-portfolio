@@ -58,7 +58,7 @@ class StrategyConfig:
     use_alt_ranking: bool = True
 
     # Entry window & threshold parameters
-    entry_mode: str = "impulse"  # "impulse" (5D move + SMA), "donchian" (N-day channel breakout), "dual_sma"
+    entry_mode: str = "impulse"  # "impulse", "donchian", "dual_sma", "regime_3state"
     donchian_window: int = 20
     sma_period: int = 50
     alt_btc_sma_period: Optional[int] = None  # Defaults to sma_period if None
@@ -73,10 +73,13 @@ class StrategyConfig:
     alt_rank_window: int = 3
 
     # Exit parameters (multi-slot portfolio simulation)
+    exit_mode: str = "atr_trailing"  # "atr_trailing", "catastrophe_plus_regime", "daily_swing_invalidation", "alt_btc_invalidation"
     use_atr_stop: bool = True
     use_hourly_stops: bool = True  # Replay exact 1H bars chronologically when data/crypto_1h exists
     atr_period: int = 14
     atr_mult: float = 2.0
+    catastrophe_atr_mult: float = 4.0  # Wide 1H safety-net stop for structural exit modes
+    swing_exit_window: int = 10  # Daily close swing high/low invalidation window
     use_basket_stop: bool = True
     streak_limit: int = 3
     use_btc_trend_exit: bool = True
@@ -84,7 +87,7 @@ class StrategyConfig:
 
     # Position sizing & Funding Rate integration
     use_vol_targeting: bool = False
-    target_ann_vol: float = 0.25
+    target_ann_vol: float = 0.50  # 50% annualized target vol (crypto-realistic, capped at 1x)
     vol_target_window: int = 20
     use_funding_pnl: bool = True
     use_funding_filter: bool = False
@@ -143,13 +146,31 @@ def load_market_panel(data_root: Optional[str] = None, symbols: Optional[List[st
     crypto_dir = os.path.dirname(alt_usdt_dir)
 
     daily_univ_path = os.path.join(crypto_dir, "daily_universe.json")
+    vision_univ_path = os.path.join(crypto_dir, "daily_universe_vision.json")
     daily_universe = {}
+    if os.path.exists(vision_univ_path):
+        try:
+            with open(vision_univ_path, "r", encoding="utf-8") as f:
+                v_du = json.load(f)
+            for k, val in v_du.items():
+                if isinstance(val, dict):
+                    entry = dict(val)
+                    entry.setdefault("source", "vision_zero_survivorship")
+                    daily_universe[k] = entry
+        except Exception:
+            pass
     if os.path.exists(daily_univ_path):
         try:
             with open(daily_univ_path, "r", encoding="utf-8") as f:
-                daily_universe = json.load(f)
+                live_du = json.load(f)
+            # Live-archived snapshots ALWAYS take precedence over Vision reconstructions
+            for k, val in live_du.items():
+                if isinstance(val, dict):
+                    entry = dict(val)
+                    entry["source"] = "archived"
+                    daily_universe[k] = entry
         except Exception:
-            daily_universe = {}
+            pass
 
     if symbols is None:
         usdt_files = sorted([f for f in os.listdir(alt_usdt_dir) if f.endswith(".csv")]) if os.path.exists(alt_usdt_dir) else []
@@ -206,28 +227,34 @@ def load_market_panel(data_root: Optional[str] = None, symbols: Optional[List[st
     usdt_quote_vol = pd.DataFrame(qvols).reindex(btc_index).fillna(0.0)
     fresh_usdt = pd.DataFrame(fresh_u).reindex(btc_index).astype("boolean").fillna(False).astype(bool)
 
-    # Load ALT/BTC pairs
+    # Load ALT/BTC pairs (synthesizing ALT/BTC = ALT_USDT / BTCUSDT for delisted pairs lacking an ALT_BTC CSV)
     btc_closes_dict, fresh_b = {}, {}
-    if os.path.exists(alt_btc_dir):
-        for sym in usdt_close.columns:
-            if sym == "BTCUSDT" or not sym.endswith("USDT"):
-                continue
-            bsym = sym[:-4] + "BTC"
-            bp = os.path.join(alt_btc_dir, f"{bsym}.csv")
-            if not os.path.exists(bp):
-                continue
+    btc_ref = usdt_close["BTCUSDT"]
+    for sym in usdt_close.columns:
+        if sym == "BTCUSDT" or not sym.endswith("USDT"):
+            continue
+        bsym = sym[:-4] + "BTC"
+        bp = os.path.join(alt_btc_dir, f"{bsym}.csv")
+        loaded_direct = False
+        if os.path.exists(bp):
             try:
                 bdf = pd.read_csv(bp, parse_dates=["date"])
-                if bdf.empty or "date" not in bdf.columns:
-                    continue
-                bdf = bdf.drop_duplicates(subset=["date"], keep="last").set_index("date").sort_index()
-                bc = pd.to_numeric(bdf["close"], errors="coerce")
-                bv = pd.to_numeric(bdf["volume"], errors="coerce").fillna(1.0) if "volume" in bdf.columns else pd.Series(1.0, index=bdf.index)
-                bvalid = bc.notna() & (bc > 0) & (bv > 0)
-                btc_closes_dict[bsym] = bc.where(bvalid)
-                fresh_b[bsym] = bvalid
+                if not bdf.empty and "date" in bdf.columns:
+                    bdf = bdf.drop_duplicates(subset=["date"], keep="last").set_index("date").sort_index()
+                    bc = pd.to_numeric(bdf["close"], errors="coerce")
+                    bv = pd.to_numeric(bdf["volume"], errors="coerce").fillna(1.0) if "volume" in bdf.columns else pd.Series(1.0, index=bdf.index)
+                    bvalid = bc.notna() & (bc > 0) & (bv > 0)
+                    btc_closes_dict[bsym] = bc.where(bvalid)
+                    fresh_b[bsym] = bvalid
+                    loaded_direct = True
             except Exception:
-                continue
+                loaded_direct = False
+        if not loaded_direct:
+            # Cross-rate fallback for historical/delisted Vision USDT pairs without separate ALT_BTC file
+            synth = (usdt_close[sym] / btc_ref).where(fresh_usdt[sym] & (btc_ref > 0))
+            if synth.notna().any():
+                btc_closes_dict[bsym] = synth
+                fresh_b[bsym] = synth.notna()
 
     alt_btc_close = pd.DataFrame(btc_closes_dict).reindex(btc_index)
     fresh_btc = pd.DataFrame(fresh_b).reindex(btc_index).astype("boolean").fillna(False).astype(bool)
@@ -477,13 +504,19 @@ def build_point_in_time_universes(
             return True
 
         if d_str in panel.daily_universe:
-            snap_syms = panel.daily_universe[d_str].get("usdt_symbols", [])
+            snap_obj = panel.daily_universe[d_str]
+            snap_syms = snap_obj.get("usdt_symbols", [])
+            snap_src = snap_obj.get("source", "archived")
             valid_snap = [s for s in snap_syms if _is_tradable_on_d(s)]
             if top_n and top_n > 0:
                 valid_snap = valid_snap[: int(top_n)]
             if valid_snap:
-                universe_by_date[d] = (valid_snap, "archived")
-                n_archived += 1
+                if snap_src == "vision_zero_survivorship":
+                    universe_by_date[d] = (valid_snap, "vision_reconstructed")
+                    n_reconstructed += 1
+                else:
+                    universe_by_date[d] = (valid_snap, "archived")
+                    n_archived += 1
                 continue
 
         # Reconstruct using comparable 30-day rolling USDT quote volume
@@ -631,6 +664,11 @@ def _precompute_indicators_for_config(panel: MarketPanel, cfg: StrategyConfig) -
     btc_below_confirm = _consecutive_true(btc_close < btc_sma, cfg.effective_btc_confirm())
     btc_dual_above = _consecutive_true(btc_sma_fast > btc_sma, cfg.effective_btc_confirm())
     btc_dual_below = _consecutive_true(btc_sma_fast < btc_sma, cfg.effective_btc_confirm())
+    # Strict 3-State Regime (BULL / NEUTRAL-CASH / BEAR): avoids whipsaw chops in sideways markets
+    btc_regime_bull = _consecutive_true((btc_close > btc_sma) & (btc_sma_fast > btc_sma), cfg.effective_btc_confirm())
+    btc_regime_bear = _consecutive_true((btc_close < btc_sma) & (btc_sma_fast < btc_sma), cfg.effective_btc_confirm())
+    btc_exit_bull = _consecutive_true((btc_close < btc_sma) | (btc_sma_fast < btc_sma), cfg.btc_exit_confirm_days)
+    btc_exit_bear = _consecutive_true((btc_close > btc_sma) | (btc_sma_fast > btc_sma), cfg.btc_exit_confirm_days)
 
     don_w = max(5, int(cfg.donchian_window))
     btc_donchian_low = panel.usdt_low["BTCUSDT"].rolling(don_w, min_periods=don_w).min().shift(1)
@@ -667,7 +705,7 @@ def _precompute_indicators_for_config(panel: MarketPanel, cfg: StrategyConfig) -
     else:
         funding_3d_ann = pd.DataFrame(index=panel.dates)
 
-    # ATR on USDT pairs
+    # ATR and Daily Swing High/Low (for structural daily-close invalidation) on USDT pairs
     prev_c = usdt_close_ff1[alt_cols].shift(1)
     h_df = panel.usdt_high[alt_cols]
     l_df = panel.usdt_low[alt_cols]
@@ -676,6 +714,10 @@ def _precompute_indicators_for_config(panel: MarketPanel, cfg: StrategyConfig) -
     tr3 = (l_df - prev_c).abs()
     tr = np.maximum(tr1, np.maximum(tr2, tr3))
     alt_atr = tr.rolling(int(cfg.atr_period), min_periods=int(cfg.atr_period)).mean().ffill(limit=1)
+
+    sw_w = max(3, int(cfg.swing_exit_window))
+    alt_swing_high = h_df.rolling(sw_w, min_periods=sw_w).max().shift(1)
+    alt_swing_low = l_df.rolling(sw_w, min_periods=sw_w).min().shift(1)
 
     return {
         "btc_close": btc_close,
@@ -688,6 +730,10 @@ def _precompute_indicators_for_config(panel: MarketPanel, cfg: StrategyConfig) -
         "btc_below_confirm": btc_below_confirm,
         "btc_dual_above": btc_dual_above,
         "btc_dual_below": btc_dual_below,
+        "btc_regime_bull": btc_regime_bull,
+        "btc_regime_bear": btc_regime_bear,
+        "btc_exit_bull": btc_exit_bull,
+        "btc_exit_bear": btc_exit_bear,
         "btc_donchian_breakdown": btc_donchian_breakdown,
         "btc_donchian_breakout": btc_donchian_breakout,
         "btc_above_exit": btc_above_exit,
@@ -700,6 +746,8 @@ def _precompute_indicators_for_config(panel: MarketPanel, cfg: StrategyConfig) -
         "alt_ann_vol": alt_ann_vol,
         "funding_3d_ann": funding_3d_ann,
         "alt_atr": alt_atr,
+        "alt_swing_high": alt_swing_high,
+        "alt_swing_low": alt_swing_low,
     }
 
 
@@ -871,21 +919,50 @@ def run_event_and_portfolio_study(
                     if open_pos["streak"] >= int(cfg.streak_limit):
                         exit_reason = "basket_underperf_stop"
 
-                # BTC trend stop
+                # BTC trend / 3-state regime exit
                 if exit_reason is None and cfg.use_btc_trend_exit:
-                    if pside == "long" and bool(ind["btc_below_exit"].at[sig_dt]):
-                        exit_reason = "btc_trend_stop"
-                    elif pside == "short" and bool(ind["btc_above_exit"].at[sig_dt]):
-                        exit_reason = "btc_trend_stop"
+                    if cfg.entry_mode == "regime_3state":
+                        if pside == "long" and bool(ind["btc_exit_bull"].at[sig_dt]):
+                            exit_reason = "btc_regime_exit"
+                        elif pside == "short" and bool(ind["btc_exit_bear"].at[sig_dt]):
+                            exit_reason = "btc_regime_exit"
+                    else:
+                        if pside == "long" and bool(ind["btc_below_exit"].at[sig_dt]):
+                            exit_reason = "btc_trend_stop"
+                        elif pside == "short" and bool(ind["btc_above_exit"].at[sig_dt]):
+                            exit_reason = "btc_trend_stop"
+
+                # Structural daily-close invalidation modes (immune to 1H intraday wicks!)
+                if exit_reason is None and cfg.exit_mode in ("catastrophe_plus_regime", "alt_btc_invalidation"):
+                    bsym_pos = psym[:-4] + "BTC"
+                    if pside == "short" and bsym_pos in ind["alt_btc_above"].columns and bool(ind["alt_btc_above"].at[sig_dt, bsym_pos]):
+                        exit_reason = "alt_btc_invalidation"
+                    elif pside == "long" and bsym_pos in ind["alt_btc_below"].columns and bool(ind["alt_btc_below"].at[sig_dt, bsym_pos]):
+                        exit_reason = "alt_btc_invalidation"
+
+                if exit_reason is None and cfg.exit_mode == "daily_swing_invalidation":
+                    if pside == "short" and psym in ind["alt_swing_high"].columns:
+                        sh = ind["alt_swing_high"].at[sig_dt, psym]
+                        if pd.notna(sh) and cur_close > float(sh):
+                            exit_reason = "daily_swing_invalidation"
+                    elif pside == "long" and psym in ind["alt_swing_low"].columns:
+                        sl = ind["alt_swing_low"].at[sig_dt, psym]
+                        if pd.notna(sl) and cur_close < float(sl):
+                            exit_reason = "daily_swing_invalidation"
 
                 # Daily ATR trailing stop fallback (used when 1H Parquet bars are unavailable for `psym`)
+                eff_atr_mult = (
+                    float(cfg.catastrophe_atr_mult)
+                    if cfg.exit_mode != "atr_trailing"
+                    else float(cfg.atr_mult)
+                )
                 if exit_reason is None and cfg.use_atr_stop and not has_1h_for_sym and psym in ind["alt_atr"].columns:
                     atr_v = ind["alt_atr"].at[sig_dt, psym]
                     if pd.notna(atr_v) and atr_v > 0:
-                        if pside == "long" and cur_close < (open_pos["peak"] - float(cfg.atr_mult) * atr_v):
-                            exit_reason = "atr_trailing_stop"
-                        elif pside == "short" and cur_close > (open_pos["trough"] + float(cfg.atr_mult) * atr_v):
-                            exit_reason = "atr_trailing_stop"
+                        if pside == "long" and cur_close < (open_pos["peak"] - eff_atr_mult * atr_v):
+                            exit_reason = "atr_catastrophe_stop" if cfg.exit_mode != "atr_trailing" else "atr_trailing_stop"
+                        elif pside == "short" and cur_close > (open_pos["trough"] + eff_atr_mult * atr_v):
+                            exit_reason = "atr_catastrophe_stop" if cfg.exit_mode != "atr_trailing" else "atr_trailing_stop"
 
             if exit_reason is not None:
                 if fresh_on_exec:
@@ -932,6 +1009,9 @@ def run_event_and_portfolio_study(
                         elif cfg.entry_mode == "dual_sma":
                             move_pass = True
                             trend_pass = bool(ind["btc_dual_above"].at[sig_dt])
+                        elif cfg.entry_mode == "regime_3state":
+                            move_pass = True
+                            trend_pass = bool(ind["btc_regime_bull"].at[sig_dt])
                         else:
                             move_pass = (btc_r > (btc_m + float(cfg.std_mult) * btc_sd)) if cfg.use_btc_move_filter else True
                             trend_pass = bool(ind["btc_above_confirm"].at[sig_dt]) if cfg.use_btc_trend_filter else True
@@ -943,6 +1023,9 @@ def run_event_and_portfolio_study(
                         elif cfg.entry_mode == "dual_sma":
                             move_pass = True
                             trend_pass = bool(ind["btc_dual_below"].at[sig_dt])
+                        elif cfg.entry_mode == "regime_3state":
+                            move_pass = True
+                            trend_pass = bool(ind["btc_regime_bear"].at[sig_dt])
                         else:
                             move_pass = (btc_r < (btc_m - float(cfg.std_mult) * btc_sd)) if cfg.use_btc_move_filter else True
                             trend_pass = bool(ind["btc_below_confirm"].at[sig_dt]) if cfg.use_btc_trend_filter else True
@@ -1137,8 +1220,14 @@ def run_event_and_portfolio_study(
                                 "univ_source": univ_source,
                             })
 
-        # ── 2b. EXACT 1H INTRADAY ATR TRAILING STOP REPLAY ON `exec_dt` ──
+        # ── 2b. EXACT 1H INTRADAY ATR TRAILING / CATASTROPHE STOP REPLAY ON `exec_dt` ──
         if has_hourly_root and cfg.use_atr_stop and open_positions:
+            eff_1h_mult = (
+                float(cfg.catastrophe_atr_mult)
+                if cfg.exit_mode != "atr_trailing"
+                else float(cfg.atr_mult)
+            )
+            stop_label = "atr_catastrophe_stop_1h" if cfg.exit_mode != "atr_trailing" else "atr_trailing_stop_1h"
             surviving = []
             for open_pos in open_positions:
                 psym = open_pos["symbol"]
@@ -1148,10 +1237,10 @@ def run_event_and_portfolio_study(
                     else np.nan
                 )
                 stop_fill = _check_intraday_1h_atr_stop(
-                    panel, open_pos, exec_dt, atr_v, cfg.atr_mult, custom_hourly_root=cfg.hourly_data_root
+                    panel, open_pos, exec_dt, atr_v, eff_1h_mult, custom_hourly_root=cfg.hourly_data_root
                 )
                 if stop_fill is not None:
-                    _close_position(open_pos, exec_dt, stop_fill, "atr_trailing_stop_1h")
+                    _close_position(open_pos, exec_dt, stop_fill, stop_label)
                 else:
                     surviving.append(open_pos)
             open_positions = surviving

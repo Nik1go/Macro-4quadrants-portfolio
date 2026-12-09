@@ -197,12 +197,105 @@ def run_passive_short_basket_benchmark(
     return {"equity_df": eq_df, "stats": stats}
 
 
+def run_passive_long_short_regime_benchmark(
+    panel: es.MarketPanel,
+    start_date: str,
+    end_date: Optional[str] = None,
+    sma_period: int = 60,
+    top_n: int = 20,
+    archived_only: bool = False,
+    fees_bps: float = 6.0,
+    slippage_bps: float = 10.0,
+    init_cash: float = 10000.0,
+) -> Dict[str, object]:
+    """
+    Passive 3-State Long/Short Regime Benchmark:
+    - BULL (`BTC > SMA(60)` & `SMA(20) > SMA(60)`) -> Equal-weight Long Top-20 altcoins
+    - BEAR (`BTC < SMA(60)` & `SMA(20) < SMA(60)`) -> Equal-weight Short Top-20 altcoins
+    - NEUTRAL (sideways / chop) -> 100% Cash
+    """
+    start_ts = pd.Timestamp(start_date)
+    end_ts = pd.Timestamp(end_date) if end_date is not None else panel.dates[-1]
+    exec_indices = [
+        i for i in range(1, len(panel.dates))
+        if panel.dates[i] >= start_ts and panel.dates[i] <= end_ts
+    ]
+    signal_dates = pd.DatetimeIndex([panel.dates[i - 1] for i in exec_indices])
+    universes, _ = es.build_point_in_time_universes(panel, signal_dates, top_n=top_n)
+    btc_close = panel.usdt_close["BTCUSDT"]
+    fast_p = max(5, sma_period // 3)
+    btc_sma_slow = btc_close.rolling(sma_period, min_periods=sma_period).mean()
+    btc_sma_fast = btc_close.rolling(fast_p, min_periods=fast_p).mean()
+    bull_reg = ((btc_close > btc_sma_slow) & (btc_sma_fast > btc_sma_slow)).fillna(False)
+    bear_reg = ((btc_close < btc_sma_slow) & (btc_sma_fast < btc_sma_slow)).fillna(False)
+
+    one_way_cost = (fees_bps + slippage_bps) / 10000.0
+    equity = float(init_cash)
+    prev_weights: Dict[str, float] = {}
+    curve = []
+    bull_days, bear_days = 0, 0
+
+    for exec_idx in exec_indices:
+        sig_dt = panel.dates[exec_idx - 1]
+        exec_dt = panel.dates[exec_idx]
+        active_univ, univ_src = universes.get(sig_dt, ([], "missing"))
+        if archived_only and univ_src != "archived":
+            active_univ = []
+
+        target_weights: Dict[str, float] = {}
+        side_sign = 0.0
+        if bool(bull_reg.at[sig_dt]):
+            side_sign = 1.0
+        elif bool(bear_reg.at[sig_dt]):
+            side_sign = -1.0
+
+        if side_sign != 0.0 and active_univ:
+            valid_syms = [
+                s for s in active_univ
+                if bool(panel.fresh_usdt.at[sig_dt, s]) and bool(panel.fresh_usdt.at[exec_dt, s])
+            ]
+            if valid_syms:
+                w = side_sign / float(len(valid_syms))
+                target_weights = {s: w for s in valid_syms}
+
+        all_syms = set(prev_weights.keys()) | set(target_weights.keys())
+        turnover = sum(abs(target_weights.get(s, 0.0) - prev_weights.get(s, 0.0)) for s in all_syms)
+        cost_ret = turnover * one_way_cost
+
+        day_ret = 0.0
+        if target_weights:
+            if side_sign > 0:
+                bull_days += 1
+            else:
+                bear_days += 1
+            rets = []
+            for s, w in target_weights.items():
+                o_px = float(panel.usdt_open.at[exec_dt, s])
+                c_px = float(panel.usdt_close.at[exec_dt, s])
+                if pd.notna(o_px) and pd.notna(c_px) and o_px > 0:
+                    raw_r = (c_px - o_px) / o_px
+                    signed_r = max(-1.0, raw_r if w > 0 else -raw_r)
+                    rets.append(abs(w) * signed_r)
+            day_ret = float(sum(rets))
+
+        equity = max(0.0, equity * (1.0 + day_ret - cost_ret))
+        prev_weights = target_weights
+        curve.append({"date": exec_dt, "Momentum_Equity": equity})
+
+    eq_df = pd.DataFrame(curve).set_index("date") if curve else pd.DataFrame()
+    stats = es.compute_portfolio_metrics(eq_df, pd.DataFrame(), init_cash=init_cash)
+    stats["active_days"] = int(bull_days + bear_days)
+    stats["bull_days"] = int(bull_days)
+    stats["bear_days"] = int(bear_days)
+    return {"equity_df": eq_df, "stats": stats}
+
+
 def _extract_row(label: str, res: dict, extra: Optional[dict] = None) -> dict:
     ps = res["portfolio_stats"]
     tdf = res["trades_df"]
     funding_sum = float(tdf["funding_pnl_usd"].sum()) if (not tdf.empty and "funding_pnl_usd" in tdf.columns) else 0.0
     n_1h_stops = (
-        int((tdf["exit_reason"] == "atr_trailing_stop_1h").sum())
+        int(tdf["exit_reason"].isin(["atr_trailing_stop_1h", "atr_catastrophe_stop_1h"]).sum())
         if (not tdf.empty and "exit_reason" in tdf.columns)
         else 0
     )
@@ -282,59 +375,51 @@ def run_tool_selection_study(
         use_confirm_days=True,
         use_alt_ranking=True,
         entry_mode="impulse",
-        sma_period=50,
-        alt_rank_window=3,
+        exit_mode="atr_trailing",
+        sma_period=60,
+        alt_rank_window=14,
         use_atr_stop=True,
-        use_hourly_stops=False,
+        use_hourly_stops=has_1h,
         atr_mult=2.0,
-        use_vol_targeting=False,
+        catastrophe_atr_mult=4.0,
+        swing_exit_window=10,
+        use_basket_stop=True,
+        use_vol_targeting=True,
+        target_ann_vol=0.50,
         use_funding_pnl=has_funding,
-        use_funding_filter=False,
+        use_funding_filter=has_funding,
+        min_short_funding_3d_ann=-0.20,
     )
 
+    # Clean structural regime template (no tight 2xATR wick-hunting, no impulse std, Vol Target 50%)
+    reg_short = replace(
+        base,
+        entry_mode="regime_3state",
+        use_vol_filter=False,
+        use_btc_move_filter=False,
+        use_basket_stop=False,
+        basket_size=6,
+    )
+    reg_ls = replace(reg_short, allow_long=True, allow_short=True)
+
     variants: List[Tuple[str, es.StrategyConfig]] = [
-        ("1_Baseline_Impulse_3d_DailyStop", base),
-        ("2_Plus_1H_Stops", replace(base, use_hourly_stops=True)),
-        ("3_Horizon_14d", replace(base, alt_rank_window=14, use_hourly_stops=has_1h)),
-        ("3b_Horizon_21d", replace(base, alt_rank_window=21, use_hourly_stops=has_1h)),
-        ("4_Entry_Donchian_20d", replace(base, entry_mode="donchian", donchian_window=20, alt_rank_window=14, use_hourly_stops=has_1h)),
-        ("4b_Entry_Donchian_30d", replace(base, entry_mode="donchian", donchian_window=30, alt_rank_window=14, use_hourly_stops=has_1h)),
-        ("5_Entry_DualSMA_20_60", replace(base, entry_mode="dual_sma", sma_period=60, alt_rank_window=14, use_hourly_stops=has_1h)),
-        ("6_Baseline_Plus_VolTarget_25pct", replace(base, use_vol_targeting=True, target_ann_vol=0.25, use_hourly_stops=has_1h)),
-        ("7_Baseline_Plus_FundingFilter", replace(base, use_funding_filter=True, min_short_funding_3d_ann=-0.20, use_hourly_stops=has_1h)),
-        (
-            "8_Combined_Donchian20_14d_VolTgt_1H",
-            replace(
-                base,
-                entry_mode="donchian",
-                donchian_window=20,
-                alt_rank_window=14,
-                use_vol_targeting=True,
-                target_ann_vol=0.25,
-                use_hourly_stops=has_1h,
-                use_funding_filter=has_funding,
-                min_short_funding_3d_ann=-0.20,
-            ),
-        ),
-        (
-            "9_Combined_Impulse_14d_VolTgt_1H",
-            replace(
-                base,
-                entry_mode="impulse",
-                alt_rank_window=14,
-                use_vol_targeting=True,
-                target_ann_vol=0.25,
-                use_hourly_stops=has_1h,
-                use_funding_filter=has_funding,
-                min_short_funding_3d_ann=-0.20,
-            ),
-        ),
+        ("1_Legacy_Impulse_3d_ATR2_EW", replace(base, sma_period=50, alt_rank_window=3, use_vol_targeting=False, use_funding_filter=False)),
+        ("2_Short_3State_ATR2_3alts_VT50", replace(reg_short, basket_size=3, exit_mode="atr_trailing", atr_mult=2.0)),
+        ("3_Short_3State_Cat4_AltBTC_6alts_VT50", replace(reg_short, exit_mode="catastrophe_plus_regime")),
+        ("4_Short_3State_DailySwing10_6alts_VT50", replace(reg_short, exit_mode="daily_swing_invalidation", swing_exit_window=10)),
+        ("5_Short_3State_PureRegime_10alts_VT50", replace(reg_short, basket_size=10, exit_mode="atr_trailing", atr_mult=4.0, use_alt_btc_filter=True)),
+        ("6_LS_3State_ATR2_6alts_VT50", replace(reg_ls, exit_mode="atr_trailing", atr_mult=2.0)),
+        ("7_LS_3State_Cat4_AltBTC_6alts_VT50", replace(reg_ls, exit_mode="catastrophe_plus_regime")),
+        ("8_LS_3State_DailySwing10_6alts_VT50", replace(reg_ls, exit_mode="daily_swing_invalidation", swing_exit_window=10)),
+        ("9_LS_3State_PureRegime_10alts_VT50", replace(reg_ls, basket_size=10, exit_mode="atr_trailing", atr_mult=4.0)),
+        ("10_LS_DualSMA_Cat4_AltBTC_6alts_VT50", replace(reg_ls, entry_mode="dual_sma", exit_mode="catastrophe_plus_regime")),
+        ("11_LongOnly_3State_Cat4_AltBTC_6alts_VT50", replace(reg_ls, allow_long=True, allow_short=False, exit_mode="catastrophe_plus_regime")),
     ]
 
     rows = []
     curves: Dict[str, pd.DataFrame] = {}
 
-    # 0) Passive Short-Basket Benchmark
+    # 0a) Passive Short-Basket Benchmark
     bench = run_passive_short_basket_benchmark(
         panel, start_date=start_date, end_date=end_date, sma_period=50, archived_only=archived_only
     )
@@ -343,7 +428,7 @@ def run_tool_selection_study(
     b_dd = float(bs.get("max_dd_pct", 0.0))
     rows.append(
         {
-            "variant": "0_Benchmark_Passive_ShortBasket_BTC_lt_SMA50",
+            "variant": "0a_Bench_Passive_Short_BTC_lt_SMA50",
             "total_return_pct": b_ret,
             "sharpe": bs.get("sharpe", 0.0),
             "calmar": round(b_ret / b_dd, 2) if b_dd > 1e-6 else 0.0,
@@ -358,7 +443,33 @@ def run_tool_selection_study(
             "has_funding_data": has_funding,
         }
     )
-    curves["0_Benchmark_Passive_ShortBasket_BTC_lt_SMA50"] = bench["equity_df"]
+    curves["0a_Bench_Passive_Short_BTC_lt_SMA50"] = bench["equity_df"]
+
+    # 0b) Passive 3-State Long/Short Benchmark
+    bench_ls = run_passive_long_short_regime_benchmark(
+        panel, start_date=start_date, end_date=end_date, sma_period=60, archived_only=archived_only
+    )
+    bls = bench_ls["stats"]
+    bls_ret = float(bls.get("tot_ret_pct", 0.0))
+    bls_dd = float(bls.get("max_dd_pct", 0.0))
+    rows.append(
+        {
+            "variant": "0b_Bench_Passive_LS_3State_SMA60",
+            "total_return_pct": bls_ret,
+            "sharpe": bls.get("sharpe", 0.0),
+            "calmar": round(bls_ret / bls_dd, 2) if bls_dd > 1e-6 else 0.0,
+            "max_dd_pct": bls_dd,
+            "n_trades": bls.get("active_days", 0),
+            "win_rate_pct": np.nan,
+            "profit_factor": np.nan,
+            "ex_top1_return_pct": np.nan,
+            "funding_pnl_usd": 0.0,
+            "n_1h_stops": 0,
+            "has_1h_data": has_1h,
+            "has_funding_data": has_funding,
+        }
+    )
+    curves["0b_Bench_Passive_LS_3State_SMA60"] = bench_ls["equity_df"]
 
     for label, cfg in variants:
         res = es.run_event_and_portfolio_study(panel, cfg, compute_ci=False)
@@ -376,31 +487,31 @@ def run_tool_selection_study(
 
 def _candidate_grid() -> List[Dict[str, object]]:
     """
-    Compact, economically motivated candidate grid for strict Walk-Forward selection (48 configs).
-    Every parameter maps to a clear trend-following hypothesis (no arbitrary micro-tuning).
+    Focused, economically grounded trend-following & structural-exit grid for Walk-Forward (36 configs).
+    Drops refuted Impulse/Donchian traps; searches over 3-State Long/Short vs Short-only regimes,
+    structural invalidation exits (no tight 2xATR wick-hunting), basket diversification & Vol Target 50%.
     """
     grid = []
-    for entry_mode in ("impulse", "donchian"):
-        for sma_period in (30, 50, 75):
-            for alt_rank_window in (7, 14, 21):
-                for use_vol_targeting in (False, True):
-                    for atr_mult in (2.0, 2.5):
-                        grid.append(
-                            {
-                                "entry_mode": entry_mode,
-                                "donchian_window": 20 if sma_period <= 50 else 30,
-                                "sma_period": sma_period,
-                                "alt_rank_window": alt_rank_window,
-                                "use_vol_targeting": use_vol_targeting,
-                                "atr_mult": atr_mult,
-                            }
-                        )
+    for allow_long in (False, True):
+        for exit_mode in ("catastrophe_plus_regime", "daily_swing_invalidation", "pure_regime_cat4"):
+            for sma_period in (40, 60, 80):
+                for basket_size in (6, 10):
+                    grid.append(
+                        {
+                            "entry_mode": "regime_3state",
+                            "allow_long": allow_long,
+                            "exit_mode": exit_mode,
+                            "sma_period": sma_period,
+                            "alt_rank_window": 14,
+                            "basket_size": basket_size,
+                        }
+                    )
     return grid
 
 
 def _param_distance(a: dict, b: dict) -> int:
     """Count how many discrete parameter dimensions differ between two candidate configs."""
-    keys = ("entry_mode", "sma_period", "alt_rank_window", "use_vol_targeting", "atr_mult")
+    keys = ("allow_long", "exit_mode", "sma_period", "basket_size")
     return sum(1 for k in keys if a[k] != b[k])
 
 
@@ -482,22 +593,56 @@ def run_strict_walk_forward(
     base_template = es.StrategyConfig(
         start_date=start_date,
         archived_only=archived_only,
-        allow_long=False,
+        allow_long=True,
         allow_short=True,
-        basket_size=3,
+        basket_size=6,
         use_skew_filter=False,
-        use_vol_filter=True,
-        use_btc_move_filter=True,
+        use_vol_filter=False,
+        use_btc_move_filter=False,
         use_btc_trend_filter=True,
         use_alt_btc_filter=True,
         use_confirm_days=True,
         use_alt_ranking=True,
         use_atr_stop=True,
         use_hourly_stops=has_1h,
+        catastrophe_atr_mult=4.0,
+        swing_exit_window=10,
+        use_basket_stop=False,
+        use_vol_targeting=True,
+        target_ann_vol=0.50,
         use_funding_pnl=has_funding,
         use_funding_filter=has_funding,
         min_short_funding_3d_ann=-0.20,
     )
+
+    def _build_cfg(params: dict, s_dt: str, e_dt: str) -> es.StrategyConfig:
+        em = params["exit_mode"]
+        if em == "pure_regime_cat4":
+            return replace(
+                base_template,
+                start_date=s_dt,
+                end_date=e_dt,
+                entry_mode=params["entry_mode"],
+                allow_long=params["allow_long"],
+                allow_short=True,
+                exit_mode="atr_trailing",
+                atr_mult=4.0,
+                sma_period=params["sma_period"],
+                alt_rank_window=params["alt_rank_window"],
+                basket_size=params["basket_size"],
+            )
+        return replace(
+            base_template,
+            start_date=s_dt,
+            end_date=e_dt,
+            entry_mode=params["entry_mode"],
+            allow_long=params["allow_long"],
+            allow_short=True,
+            exit_mode=em,
+            sma_period=params["sma_period"],
+            alt_rank_window=params["alt_rank_window"],
+            basket_size=params["basket_size"],
+        )
 
     fold_summaries: List[dict] = []
     oos_daily_returns: List[pd.Series] = []
@@ -517,17 +662,7 @@ def run_strict_walk_forward(
         # Step 1: Train strictly on [train_start, train_end]
         train_records = []
         for params in grid:
-            cfg_tr = replace(
-                base_template,
-                start_date=train_start,
-                end_date=train_end,
-                entry_mode=params["entry_mode"],
-                donchian_window=params["donchian_window"],
-                sma_period=params["sma_period"],
-                alt_rank_window=params["alt_rank_window"],
-                use_vol_targeting=params["use_vol_targeting"],
-                atr_mult=params["atr_mult"],
-            )
+            cfg_tr = _build_cfg(params, train_start, train_end)
             res_tr = es.run_event_and_portfolio_study(panel, cfg_tr, compute_ci=False)
             ps_tr = res_tr["portfolio_stats"]
             all_train_sharpes.append(float(ps_tr["sharpe"]))
@@ -545,17 +680,7 @@ def run_strict_walk_forward(
         p = chosen["params"]
 
         # Step 2: Blind OOS test strictly on [test_start, test_end]
-        cfg_oos = replace(
-            base_template,
-            start_date=test_start,
-            end_date=test_end,
-            entry_mode=p["entry_mode"],
-            donchian_window=p["donchian_window"],
-            sma_period=p["sma_period"],
-            alt_rank_window=p["alt_rank_window"],
-            use_vol_targeting=p["use_vol_targeting"],
-            atr_mult=p["atr_mult"],
-        )
+        cfg_oos = _build_cfg(p, test_start, test_end)
         res_oos = es.run_event_and_portfolio_study(panel, cfg_oos, compute_ci=False)
         ps_oos = res_oos["portfolio_stats"]
         eq_oos = res_oos["equity_df"]
@@ -577,11 +702,10 @@ def run_strict_walk_forward(
                 "fold": fold_num,
                 "train_window": f"{train_start} -> {train_end}",
                 "test_window": f"{test_start} -> {test_end}",
-                "chosen_entry": p["entry_mode"],
+                "chosen_sides": "Long+Short" if p["allow_long"] else "Short-Only",
+                "chosen_exit": p["exit_mode"],
                 "chosen_sma": p["sma_period"],
-                "chosen_rank_w": p["alt_rank_window"],
-                "chosen_vol_tgt": p["use_vol_targeting"],
-                "chosen_atr_mult": p["atr_mult"],
+                "chosen_basket": p["basket_size"],
                 "train_sharpe": round(chosen["train_sharpe"], 2),
                 "train_robust_score": chosen["robust_train_score"],
                 "train_return_pct": round(chosen["train_return_pct"], 2),
@@ -593,10 +717,10 @@ def run_strict_walk_forward(
                 "oos_win_rate_pct": ps_oos["win_rate_pct"],
             }
         )
+        sides_lbl = "L+S" if p["allow_long"] else "S-Only"
         print(
             f"  WF Fold {fold_num} [{test_start}..{test_end}] | "
-            f"Selected: {p['entry_mode']:<8s} SMA={p['sma_period']:<2d} Rank={p['alt_rank_window']:<2d}d "
-            f"VolTgt={str(p['use_vol_targeting']):<5s} ATR={p['atr_mult']} | "
+            f"Selected: {sides_lbl:<6s} {p['exit_mode']:<24s} SMA={p['sma_period']:<2d} K={p['basket_size']:<2d} | "
             f"Train SR={chosen['train_sharpe']:+.2f} -> OOS Ret={ps_oos['tot_ret_pct']:+.2f}% "
             f"(SR={ps_oos['sharpe']:+.2f}, DD={ps_oos['max_dd_pct']:.1f}%, N={ps_oos['n_trades']})"
         )

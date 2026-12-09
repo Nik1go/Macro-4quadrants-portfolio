@@ -30,10 +30,14 @@ Usage on VPS:
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import io
 import json
 import os
 import sys
 import time
+import xml.etree.ElementTree as ET
+import zipfile
 from typing import Dict, List, Optional, Set, Tuple
 
 import numpy as np
@@ -45,6 +49,8 @@ if CURRENT_DIR not in sys.path:
     sys.path.insert(0, CURRENT_DIR)
 
 FAPI_BASE = "https://fapi.binance.com"
+VISION_METRICS_BASE = "https://data.binance.vision/data/futures/um/daily/metrics"
+VISION_S3_LIST_URL = "https://s3-ap-northeast-1.amazonaws.com/data.binance.vision"
 FUNDING_COLS = ["timestamp", "funding_rate", "mark_price"]
 SENTIMENT_COLS = [
     "timestamp",
@@ -500,17 +506,210 @@ def audit_futures_datasets(futures_root: Optional[str] = None) -> Dict[str, obje
     return report
 
 
+def parse_vision_metrics_csv_bytes(raw_bytes: bytes) -> pd.DataFrame:
+    """
+    Parse a Binance Vision Futures daily `metrics` CSV (5-minute snapshots) and resample
+    cleanly to 1H granularity aligned with `SENTIMENT_COLS`:
+      - `sum_open_interest` -> `open_interest`
+      - `sum_open_interest_value` -> `open_interest_usd`
+      - `count_toptrader_long_short_ratio` -> `top_trader_account_ls_ratio` (Whales accounts)
+      - `sum_toptrader_long_short_ratio` -> `top_trader_position_ls_ratio` (Whales positions)
+      - `count_long_short_ratio` -> `global_account_ls_ratio` (Retails / all accounts)
+    """
+    df = pd.read_csv(io.BytesIO(raw_bytes))
+    if df.empty or "create_time" not in df.columns:
+        return pd.DataFrame(columns=SENTIMENT_COLS)
+
+    ts = pd.to_datetime(df["create_time"], utc=True, errors="coerce").dt.tz_localize(None)
+    df = df[ts.notna()].copy()
+    if df.empty:
+        return pd.DataFrame(columns=SENTIMENT_COLS)
+
+    df["timestamp"] = ts[ts.notna()].dt.floor("h")
+    out = pd.DataFrame({
+        "timestamp": df["timestamp"],
+        "open_interest": pd.to_numeric(df.get("sum_open_interest"), errors="coerce"),
+        "open_interest_usd": pd.to_numeric(df.get("sum_open_interest_value"), errors="coerce"),
+        "top_trader_account_ls_ratio": pd.to_numeric(df.get("count_toptrader_long_short_ratio"), errors="coerce"),
+        "top_trader_position_ls_ratio": pd.to_numeric(df.get("sum_toptrader_long_short_ratio"), errors="coerce"),
+        "global_account_ls_ratio": pd.to_numeric(df.get("count_long_short_ratio"), errors="coerce"),
+    })
+    # Take last 5m snapshot inside each 1H bucket (exact hour-end reading)
+    out = (
+        out.sort_values("timestamp")
+        .groupby("timestamp", as_index=False)
+        .last()[SENTIMENT_COLS]
+        .sort_values("timestamp")
+        .reset_index(drop=True)
+    )
+    return out
+
+
+def _list_vision_metrics_keys(symbol: str, start_date: str, end_date: str, timeout: int = 15) -> List[str]:
+    """Query Binance Vision S3 listing for exact existing daily metrics ZIP keys for `symbol`."""
+    prefix = f"data/futures/um/daily/metrics/{symbol}/"
+    keys: List[str] = []
+    continuation = None
+    pages = 0
+    while pages < 10:
+        pages += 1
+        params = {"list-type": "2", "prefix": prefix, "max-keys": "1000"}
+        if continuation:
+            params["continuation-token"] = continuation
+        try:
+            resp = requests.get(VISION_S3_LIST_URL, params=params, timeout=timeout)
+            if resp.status_code != 200:
+                return []
+            root = ET.fromstring(resp.text)
+            ns = root.tag.split("}")[0] + "}" if root.tag.startswith("{") else ""
+            for obj in root.findall(f"{ns}Contents"):
+                k_el = obj.find(f"{ns}Key")
+                if k_el is None or not k_el.text or not k_el.text.endswith(".zip"):
+                    continue
+                # Filename format: {SYM}-metrics-YYYY-MM-DD.zip
+                fname = k_el.text.rsplit("/", 1)[-1]
+                date_part = fname.replace(f"{symbol}-metrics-", "").replace(".zip", "")
+                if len(date_part) == 10 and start_date <= date_part <= end_date:
+                    keys.append(k_el.text)
+            is_trunc = root.find(f"{ns}IsTruncated")
+            next_tok = root.find(f"{ns}NextContinuationToken")
+            if is_trunc is not None and is_trunc.text == "true" and next_tok is not None and next_tok.text:
+                continuation = next_tok.text
+            else:
+                break
+        except Exception:
+            return []
+    return sorted(keys)
+
+
+def fetch_symbol_vision_metrics(
+    symbol: str,
+    start_date: str = "2023-01-01",
+    end_date: Optional[str] = None,
+    workers_per_symbol: int = 8,
+    timeout: int = 15,
+) -> pd.DataFrame:
+    """Download historical daily Futures metrics (OI + Whales + Retails) from Binance Vision for `symbol`."""
+    if end_date is None:
+        end_date = (pd.Timestamp.now(tz="UTC").normalize() - pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+
+    keys = _list_vision_metrics_keys(symbol, start_date=start_date, end_date=end_date, timeout=timeout)
+    if not keys:
+        # Fallback if S3 listing is unavailable
+        dates = pd.date_range(start_date, end_date, freq="D")
+        keys = [f"data/futures/um/daily/metrics/{symbol}/{symbol}-metrics-{d.strftime('%Y-%m-%d')}.zip" for d in dates]
+
+    def _download_one(key: str) -> Optional[pd.DataFrame]:
+        url = f"https://data.binance.vision/{key}"
+        try:
+            resp = requests.get(url, timeout=timeout)
+            if resp.status_code != 200:
+                return None
+            with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
+                for name in zf.namelist():
+                    if name.endswith(".csv"):
+                        parsed = parse_vision_metrics_csv_bytes(zf.read(name))
+                        return parsed if not parsed.empty else None
+        except Exception:
+            return None
+        return None
+
+    frames: List[pd.DataFrame] = []
+    with ThreadPoolExecutor(max_workers=max(1, int(workers_per_symbol))) as pool:
+        for df_day in pool.map(_download_one, keys):
+            if df_day is not None and not df_day.empty:
+                frames.append(df_day)
+
+    if not frames:
+        return pd.DataFrame(columns=SENTIMENT_COLS)
+
+    combined = pd.concat(frames, ignore_index=True)
+    combined = (
+        combined.drop_duplicates(subset=["timestamp"], keep="last")
+        .sort_values("timestamp")
+        .reset_index(drop=True)
+    )
+    return combined
+
+
+def run_vision_sentiment_backfill(
+    start_date: str = "2023-01-01",
+    symbols: Optional[List[str]] = None,
+    max_symbols: Optional[int] = 100,
+    workers: int = 8,
+    futures_root: Optional[str] = None,
+) -> Dict[str, object]:
+    """
+    Backfill multi-year Open Interest + Whales & Retails Long/Short ratios from Binance Vision
+    (`data.binance.vision/data/futures/um/daily/metrics/`), overcoming the 30-day REST API limit.
+    Resumable via `vision_sentiment_checkpoint.json`.
+    """
+    root, _, sentiment_dir = _get_futures_dirs(futures_root)
+    ckpt_path = os.path.join(root, "vision_sentiment_checkpoint.json")
+
+    target_symbols = symbols if symbols is not None else discover_target_symbols(futures_root=root, max_symbols=max_symbols)
+    perp_symbols = fetch_futures_perp_symbols()
+    if perp_symbols:
+        valid_symbols = [s for s in target_symbols if s in perp_symbols]
+    else:
+        valid_symbols = list(target_symbols)
+
+    done: Set[str] = set()
+    if os.path.exists(ckpt_path):
+        try:
+            with open(ckpt_path, "r", encoding="utf-8") as f:
+                done = set(json.load(f).get("completed_symbols", []))
+        except Exception:
+            done = set()
+
+    print(
+        f"Binance Vision Futures Metrics Backfill (OI + Whales + Retails) | "
+        f"targets={len(valid_symbols)} | already_done={len(done)} | start_date={start_date}"
+    )
+
+    updated = 0
+    for idx, sym in enumerate(valid_symbols, 1):
+        sent_path = os.path.join(sentiment_dir, f"{sym}.parquet")
+        if sym in done and os.path.exists(sent_path):
+            updated += 1
+            continue
+        df_vis = fetch_symbol_vision_metrics(sym, start_date=start_date, workers_per_symbol=workers)
+        n_rows, mn, mx = _merge_and_save_parquet(df_vis, sent_path, SENTIMENT_COLS)
+        if n_rows > 0:
+            updated += 1
+        done.add(sym)
+        with open(ckpt_path, "w", encoding="utf-8") as f:
+            json.dump({"completed_symbols": sorted(done)}, f, indent=2)
+        print(f"  [{idx:>3d}/{len(valid_symbols)}] {sym:<12s} sentiment={n_rows:>6d} 1H bars ({str(mn)[:10]} .. {str(mx)[:10]})")
+
+    if os.path.exists(ckpt_path) and len(done) >= len(valid_symbols):
+        try:
+            os.remove(ckpt_path)
+        except OSError:
+            pass
+
+    print(f"Binance Vision Futures Metrics backfill complete: {updated} symbols saved.")
+    return {"updated_symbols": updated, "start_date": start_date}
+
+
 def main():
     parser = argparse.ArgumentParser(description="Binance USD-M Futures Funding & Sentiment Archiver")
-    parser.add_argument("--mode", choices=["backfill", "update", "audit"], default="update")
+    parser.add_argument("--mode", choices=["backfill", "backfill-vision", "update", "audit"], default="update")
     parser.add_argument("--start-date", default="2023-01-01")
     parser.add_argument("--max-symbols", type=int, default=None)
+    parser.add_argument("--workers", type=int, default=8, help="Concurrent downloads for --mode backfill-vision")
     parser.add_argument("--no-sentiment", action="store_true", help="Skip OI / Long-Short sentiment endpoints")
     parser.add_argument("--sentiment-period", default="1h", choices=["1h", "4h", "1d"])
     args = parser.parse_args()
 
     if args.mode == "audit":
         audit_futures_datasets()
+    elif args.mode == "backfill-vision":
+        run_vision_sentiment_backfill(
+            start_date=args.start_date,
+            max_symbols=args.max_symbols if args.max_symbols is not None else 100,
+            workers=args.workers,
+        )
     else:
         run_futures_collection(
             mode=args.mode,
