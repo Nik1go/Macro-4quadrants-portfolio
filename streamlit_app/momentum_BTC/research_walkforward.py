@@ -1105,6 +1105,138 @@ def run_range_spread_and_ensemble_study(
     return pd.DataFrame(rows)
 
 
+def run_topn_universe_study(
+    panel: es.MarketPanel,
+    start_date: str = "2023-01-01",
+    end_date: Optional[str] = None,
+    archived_only: bool = False,
+    top_n_values: Tuple[int, ...] = (20, 30, 40, 50),
+    init_cash: float = 10000.0,
+) -> pd.DataFrame:
+    """
+    Compare point-in-time universe breadth (`Top 20` vs `Top 30` vs `Top 40` vs `Top 50`)
+    on our validated 3-pocket Multi-SMA Ensemble (`1/3 SMA40 + 1/3 SMA50 + 1/3 SMA60`).
+    """
+    has_1h = panel.hourly_data_dir is not None and os.path.isdir(panel.hourly_data_dir)
+    has_funding = panel.funding_daily is not None and not panel.funding_daily.empty
+    btc_close = panel.usdt_close["BTCUSDT"]
+
+    rows = []
+    for tn in top_n_values:
+        cfg = es.StrategyConfig(
+            start_date=start_date,
+            end_date=end_date,
+            top_n=int(tn),
+            archived_only=archived_only,
+            allow_long=True,
+            allow_short=True,
+            basket_size=6,
+            long_btc_only=True,
+            entry_mode="regime_3state",
+            exit_mode="catastrophe_plus_regime",
+            alt_rank_window=30,
+            alt_rank_mode="risk_adj",
+            use_vol_filter=False,
+            use_basket_stop=False,
+            use_vol_targeting=True,
+            target_ann_vol=0.50,
+            use_hourly_stops=has_1h,
+            catastrophe_atr_mult=4.0,
+            use_funding_pnl=has_funding,
+            spot_long_zero_funding=True,
+            use_funding_filter=has_funding,
+            min_short_funding_3d_ann=-0.20,
+        )
+        ens = es.run_multi_sma_ensemble_study(panel, cfg, smas=(40, 50, 60), init_cash=init_cash)
+        ps = ens["portfolio_stats"]
+        eq_df = ens["equity_df"]
+        tdf = ens["trades_df"]
+        tot = float(ps.get("tot_ret_pct", 0.0))
+        dd = float(ps.get("max_dd_pct", 0.0))
+        row = {
+            "variant": f"Ensemble_40_50_60_Top{int(tn)}",
+            "top_n": int(tn),
+            "total_return_pct": tot,
+            "sharpe": ps.get("sharpe", 0.0),
+            "calmar": round(tot / dd, 2) if dd > 1e-6 else 0.0,
+            "max_dd_pct": dd,
+            "n_trades": ps.get("n_trades", 0),
+            "win_rate_pct": ps.get("win_rate_pct", 0.0),
+            "ex_top1_return_pct": ps.get("ex_top1_tot_ret_pct", 0.0),
+            "funding_pnl_usd": ps.get("funding_pnl_usd", 0.0),
+            "n_distinct_syms": int(tdf["symbol"].nunique()) if (not tdf.empty and "symbol" in tdf.columns) else 0,
+        }
+        row.update(compute_btc_benchmark_attribution(eq_df, btc_close, init_cash=init_cash))
+        row.update(_yearly_returns_from_equity(eq_df, init_cash=init_cash))
+        rows.append(row)
+
+    return pd.DataFrame(rows)
+
+
+def run_2022_autopsy(
+    panel: es.MarketPanel,
+    start_date: str = "2021-05-01",
+    end_date: str = "2022-12-31",
+    top_n: int = 20,
+) -> Dict[str, pd.DataFrame]:
+    """
+    Trade-by-trade forensic autopsy of `R4` (3-pocket SMA 40/50/60) on Blind OOS 2021-2022:
+    prints PnL breakdown by Year x Side, by Exit Reason, and the 12 worst trades of 2022.
+    """
+    cfg = es.StrategyConfig(
+        start_date=start_date,
+        end_date=end_date,
+        top_n=int(top_n),
+        allow_long=True,
+        allow_short=True,
+        basket_size=6,
+        long_btc_only=True,
+        entry_mode="regime_3state",
+        exit_mode="catastrophe_plus_regime",
+        alt_rank_window=30,
+        alt_rank_mode="risk_adj",
+        use_vol_filter=False,
+        use_basket_stop=False,
+        use_vol_targeting=True,
+        target_ann_vol=0.50,
+        use_hourly_stops=True,
+        catastrophe_atr_mult=4.0,
+        use_funding_pnl=True,
+        spot_long_zero_funding=True,
+        use_funding_filter=True,
+        min_short_funding_3d_ann=-0.20,
+    )
+    ens = es.run_multi_sma_ensemble_study(panel, cfg, smas=(40, 50, 60))
+    tdf = ens["trades_df"]
+    if tdf.empty:
+        return {"by_year_side": pd.DataFrame(), "by_exit": pd.DataFrame(), "worst_2022": pd.DataFrame()}
+
+    t = tdf.copy()
+    t["year"] = t["entry_date"].str[:4]
+    by_year_side = t.groupby(["year", "side"]).agg(
+        n=("pnl_usd", "count"),
+        win_pct=("pnl_usd", lambda s: round(100.0 * (s > 0).mean(), 1)),
+        pnl_usd=("pnl_usd", "sum"),
+        med_ret=("net_return_pct", "median"),
+        mean_ret=("net_return_pct", "mean"),
+        worst_ret=("net_return_pct", "min"),
+        avg_hold=("holding_days", "mean"),
+    ).round(2).reset_index()
+
+    by_exit = t[t["year"] == "2022"].groupby(["side", "exit_reason"]).agg(
+        n=("pnl_usd", "count"),
+        win_pct=("pnl_usd", lambda s: round(100.0 * (s > 0).mean(), 1)),
+        pnl_usd=("pnl_usd", "sum"),
+        med_ret=("net_return_pct", "median"),
+        worst_ret=("net_return_pct", "min"),
+    ).round(2).reset_index()
+
+    cols_w = ["pocket_sma", "symbol", "side", "entry_date", "exit_date", "holding_days", "net_return_pct", "pnl_usd", "exit_reason"]
+    worst_2022 = t[t["year"] == "2022"].sort_values("pnl_usd", ascending=True)[[c for c in cols_w if c in t.columns]].head(12)
+
+    return {"by_year_side": by_year_side, "by_exit": by_exit, "worst_2022": worst_2022}
+
+
 def _candidate_grid() -> List[Dict[str, object]]:
     """
     Compact, economically grounded Multi-Horizon CTA Walk-Forward grid (12 configs).
@@ -1454,8 +1586,9 @@ def run_full_walkforward_suite(
     cta_only: bool = False,
     sma_plateau_only: bool = False,
     range_study_only: bool = False,
+    topn_autopsy_only: bool = False,
 ) -> Dict[str, object]:
-    """Run studies (Horizons, Tool Selection, Futures Ablation, Multi-Horizon CTA, SMA Plateau, Range Spread, Walk-Forward)."""
+    """Run studies (Horizons, Tool Selection, Futures Ablation, Multi-Horizon CTA, SMA Plateau, Range Spread, Top-N/Autopsy, Walk-Forward)."""
     if data_dir is not None and os.path.exists(os.path.join(data_dir, "prices_usdt_daily.csv")):
         panel = load_panel_from_export_dir(data_dir)
     else:
@@ -1490,7 +1623,8 @@ def run_full_walkforward_suite(
     cta_df = pd.DataFrame()
     plateau_df = pd.DataFrame()
     range_df = pd.DataFrame()
-    focused_mode = cta_only or sma_plateau_only or range_study_only
+    topn_df = pd.DataFrame()
+    focused_mode = cta_only or sma_plateau_only or range_study_only or topn_autopsy_only
 
     if not focused_mode:
         base_cfg = es.StrategyConfig(
@@ -1542,6 +1676,23 @@ def run_full_walkforward_suite(
         )
         print(range_df.to_string(index=False))
 
+    if topn_autopsy_only:
+        print("\n[A] Running Top-N Universe Size Study (Top 20 / 30 / 40 / 50) on 3-Pocket Ensemble 40/50/60...")
+        topn_df = run_topn_universe_study(
+            panel, start_date=start_date, end_date=end_date, archived_only=archived_only
+        )
+        print(topn_df.to_string(index=False))
+
+        if not archived_only:
+            print("\n[B] Running 2021-2022 Blind OOS Forensic Autopsy (R4 3-Pocket Ensemble 40/50/60)...")
+            aut = run_2022_autopsy(panel)
+            print("\n--- 2021-2022 PAR ANNEE x COTE ---")
+            print(aut["by_year_side"].to_string(index=False))
+            print("\n--- 2022 PAR RAISON DE SORTIE ---")
+            print(aut["by_exit"].to_string(index=False))
+            print("\n--- TOP 12 PIRES TRADES DE 2022 ---")
+            print(aut["worst_2022"].to_string(index=False))
+
     if skip_walkforward or focused_mode:
         wf_res: Dict[str, object] = {"skipped": True, "oos_stats": {}, "oos_benchmark_stats": {}, "dsr": {}}
         print("\n[7/7] Walk-Forward skipped.")
@@ -1572,6 +1723,8 @@ def run_full_walkforward_suite(
         plateau_df.to_csv(os.path.join(output_dir, "sma_plateau_btc_attribution.csv"), index=False)
     if not range_df.empty:
         range_df.to_csv(os.path.join(output_dir, "range_spread_ensemble_study.csv"), index=False)
+    if not topn_df.empty:
+        topn_df.to_csv(os.path.join(output_dir, "topn_universe_study.csv"), index=False)
     if isinstance(wf_res.get("folds_df"), pd.DataFrame) and not wf_res["folds_df"].empty:
         wf_res["folds_df"].to_csv(os.path.join(output_dir, "walkforward_folds.csv"), index=False)
     if isinstance(wf_res.get("oos_equity_df"), pd.DataFrame) and not wf_res["oos_equity_df"].empty:
@@ -1619,6 +1772,7 @@ def main():
     parser.add_argument("--cta-only", action="store_true", help="Run ONLY the Multi-Horizon CTA M0..M12 study (fast ~45s)")
     parser.add_argument("--sma-plateau", action="store_true", help="Run ONLY the SMA Stability Plateau (30..90) + BTC Alpha/Beta Attribution (fast ~45s)")
     parser.add_argument("--range-study", action="store_true", help="Run ONLY the Ensemble 40/50/60 & Market-Neutral Range Spread study R1..R12 (fast ~45s)")
+    parser.add_argument("--topn-autopsy", action="store_true", help="Run Top-N universe study (20/30/40/50) + 2022 forensic autopsy (fast ~45s)")
     parser.add_argument("--output-dir", default=None)
     args = parser.parse_args()
 
@@ -1634,6 +1788,7 @@ def main():
         cta_only=args.cta_only,
         sma_plateau_only=args.sma_plateau,
         range_study_only=args.range_study,
+        topn_autopsy_only=args.topn_autopsy,
     )
 
 

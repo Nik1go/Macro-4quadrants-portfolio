@@ -1,19 +1,26 @@
 """
-Offline Research & Backtest Generator for Crypto Momentum Strategy.
+Offline Research & Backtest Generator for Crypto Momentum 3-Pocket Multi-SMA CTA Strategy.
 
-Runs on strictly closed candles using the corrected point-in-time universe,
-common warmup-aligned evaluation dates, 00:05 UTC execution price modeling,
-and filter ablation analysis.
+Generates the clean artifacts consumed by `app_momentum.py` (Tab 3 - Recherche & Etudes):
+1. 3-Pocket Multi-SMA Ensemble (`1/3 SMA40 + 1/3 SMA50 + 1/3 SMA60`) equity curves, trade log & summary
+   (Long Spot BTC in BULL / Short Perp Top-6 Risk-Adj 30d Alts in BEAR / Cash in NEUTRAL,
+   Vol Target 50%, 4xATR 1H catastrophe stop, ALT/BTC structural invalidation).
+2. Multi-parameter Plateau Heatmap Grid (`SMA 30..90` x `Rank Mode` x `Basket Size` x `Long Mode`)
+   evaluated on 100% identical common warmup-aligned dates.
+3. SMA Stability Plateau & BTC Alpha/Beta Attribution table.
 
 Usage:
-    airflow_venv/bin/python streamlit_app/momentum_BTC/backtest/run_backtest.py --start-date 2025-01-01
-    airflow_venv/bin/python streamlit_app/momentum_BTC/backtest/run_backtest.py --offline --archived-only
+    ./airflow_venv/bin/python -u streamlit_app/momentum_BTC/backtest/run_backtest.py --offline --start-date 2023-01-01
+    ./airflow_venv/bin/python -u streamlit_app/momentum_BTC/backtest/run_backtest.py --offline --archived-only --start-date 2026-03-23
 """
 
 import argparse
+from dataclasses import replace
 import json
 import os
 import sys
+
+import numpy as np
 import pandas as pd
 
 current_dir = os.path.dirname(os.path.abspath(__file__))
@@ -26,25 +33,30 @@ if project_root not in sys.path:
     sys.path.insert(0, project_root)
 
 import data_fetcher as dfetch
-import momentum_utils as mu
 from event_study import (
     StrategyConfig,
     load_market_panel,
+    resolve_common_eval_dates,
     run_event_and_portfolio_study,
-    run_filter_ablation,
+    run_multi_sma_ensemble_study,
+)
+from research_walkforward import (
+    _yearly_returns_from_equity,
+    compute_btc_benchmark_attribution,
+    run_sma_plateau_and_btc_attribution,
 )
 
 
 def run_offline_backtest(
-    start_date: str = "2025-01-01",
+    start_date: str = "2023-01-01",
     offline: bool = False,
     archived_only: bool = False,
     top_n: int = 20,
     data_root: str = None,
 ):
-    print("=" * 65)
-    print("Starting Corrected Crypto Momentum Research & Backtest...")
-    print("=" * 65)
+    print("=" * 68)
+    print("Crypto Momentum 3-Pocket Multi-SMA CTA Offline Backtest Generator")
+    print("=" * 68)
 
     alt_usdt_dir, _ = dfetch._get_data_dirs(data_root=data_root)
     crypto_data_dir = os.path.dirname(alt_usdt_dir)
@@ -53,125 +65,172 @@ def run_offline_backtest(
 
     if not offline:
         try:
-            top_symbols, _ = dfetch.fetch_top_symbols(n=80, data_root=data_root)
+            dfetch.fetch_top_symbols(n=80, data_root=data_root)
         except Exception as e:
-            print(f"⚠️ Network symbol refresh skipped ({e}), using local CSV symbols.")
-            top_symbols = sorted(dfetch._existing_csv_symbols(alt_usdt_dir))
-    else:
-        top_symbols = sorted(dfetch._existing_csv_symbols(alt_usdt_dir))
+            print(f"Network symbol refresh skipped ({e}), using local CSV symbols.")
 
-    print(f"Symbols loaded: {len(top_symbols)} | Start date: {start_date} | Archived-only: {archived_only}")
+    panel = load_market_panel(data_root=data_root)
+    has_1h = panel.hourly_data_dir is not None and os.path.isdir(panel.hourly_data_dir)
+    has_funding = panel.funding_daily is not None and not panel.funding_daily.empty
 
-    daily_univ_path = os.path.join(crypto_data_dir, "daily_universe.json")
-    daily_universe_dict = {}
-    if os.path.exists(daily_univ_path):
-        with open(daily_univ_path, "r", encoding="utf-8") as f:
-            daily_universe_dict = json.load(f)
-        print(f"Loaded daily_universe.json snapshots: {len(daily_universe_dict)} archived days.")
-
-    # 1. Full Multi-Parameter Grid Search (Short-only, No Skew, Basket 3 & 1 for comparison, common evaluation dates)
-    results_df, best_params, pf, btc_close = mu.run_grid_search_simulation(
-        symbols=top_symbols,
-        start_date=start_date,
-        sma_periods=[20, 30, 50, 80, 120],
-        roll_lookbacks=[30, 60, 120, 180, 240],
-        skew_threshs=[None],
-        std_mults=[0.3, 0.5, 0.8],
-        atr_mults=[2.0, 3.0],
-        streak_limits=[2, 3],
-        vol_filters=[True, False],
-        basket_sizes=[3],
-        allow_long=False,
-        allow_short=True,
-        fees_bps=6,
-        slippage_bps=10,
-        daily_universe_dict=daily_universe_dict,
-        archived_only=archived_only,
-        top_n=top_n,
-        data_root=data_root,
+    print(
+        f"Panel loaded: {len(panel.usdt_close.columns)} USDT symbols | start={start_date} | "
+        f"archived_only={archived_only} | 1H_stops={has_1h} | funding={has_funding}"
     )
 
-    grid_path = os.path.join(backtest_out_dir, "grid_search_results.csv")
-    if results_df is not None and not results_df.empty:
-        results_df.to_csv(grid_path, index=False)
-        print(f"Saved: {grid_path} ({len(results_df)} combinations on identical dates)")
-
-    # 2. Run Baseline Short-Only 3-Crypto Basket Event Study & Filter Ablation
-    panel = load_market_panel(data_root=data_root, symbols=top_symbols)
-    base_cfg = StrategyConfig(
+    # 1. Production 3-Pocket Multi-SMA CTA Ensemble (1/3 SMA40 + 1/3 SMA50 + 1/3 SMA60)
+    prod_cfg = StrategyConfig(
         start_date=start_date,
-        top_n=top_n,
+        top_n=int(top_n),
         archived_only=archived_only,
-        allow_long=False,
+        allow_long=True,
         allow_short=True,
-        basket_size=3,
-        sma_period=int(best_params[0]) if best_params else 50,
-        roll_lookback=int(best_params[1]) if best_params else 120,
+        basket_size=6,
+        long_btc_only=True,
+        entry_mode="regime_3state",
+        exit_mode="catastrophe_plus_regime",
+        sma_period=50,
+        alt_rank_window=30,
+        alt_rank_mode="risk_adj",
         use_skew_filter=False,
-        skew_thresh=0.0,
-        std_mult=float(best_params[3]) if best_params else 0.5,
-        atr_mult=float(best_params[4]) if best_params else 2.0,
-        streak_limit=int(best_params[5]) if best_params else 3,
-        use_vol_filter=bool(best_params[6]) if best_params else True,
+        use_vol_filter=False,
+        use_btc_move_filter=False,
+        use_btc_trend_filter=True,
+        use_alt_btc_filter=True,
+        use_confirm_days=True,
+        use_alt_ranking=True,
+        use_atr_stop=True,
+        use_hourly_stops=has_1h,
+        catastrophe_atr_mult=4.0,
+        use_basket_stop=False,
+        use_vol_targeting=True,
+        target_ann_vol=0.50,
+        use_funding_pnl=has_funding,
+        spot_long_zero_funding=True,
+        use_funding_filter=has_funding,
+        min_short_funding_3d_ann=-0.20,
     )
-    study = run_event_and_portfolio_study(panel, base_cfg)
-    ablation_df, ablation_meta = run_filter_ablation(panel, base_cfg, target_horizon=5)
 
-    events_path = os.path.join(backtest_out_dir, "events_log.csv")
-    study["events_df"].to_csv(events_path, index=False)
-    print(f"Saved: {events_path} ({len(study['events_df'])} events)")
+    ens = run_multi_sma_ensemble_study(panel, prod_cfg, smas=(40, 50, 60), init_cash=10000.0)
+    eq_df = ens["equity_df"].copy()
+    trades_df = ens["trades_df"]
+    pstats = ens["portfolio_stats"]
 
-    ablation_path = os.path.join(backtest_out_dir, "filter_ablation.csv")
-    ablation_df.to_csv(ablation_path, index=False)
-    print(f"Saved: {ablation_path}")
-
-    if not study["equity_df"].empty:
+    btc_close = panel.usdt_close["BTCUSDT"]
+    if not eq_df.empty:
+        btc_sub = btc_close.reindex(eq_df.index).ffill()
+        if pd.notna(btc_sub.iloc[0]) and float(btc_sub.iloc[0]) > 0:
+            eq_df["Buy_and_Hold_BTC"] = 10000.0 * (btc_sub / float(btc_sub.iloc[0]))
         equity_path = os.path.join(backtest_out_dir, "equity_curves.csv")
-        study["equity_df"].to_csv(equity_path)
-        print(f"Saved: {equity_path}")
+        eq_df.to_csv(equity_path)
+        print(f"Saved: {equity_path} ({len(eq_df)} days)")
 
-    pstats = study["portfolio_stats"]
+    if not trades_df.empty:
+        trades_path = os.path.join(backtest_out_dir, "trades_log.csv")
+        trades_df.to_csv(trades_path, index=False)
+        print(f"Saved: {trades_path} ({len(trades_df)} trades)")
+
+    btc_attr = compute_btc_benchmark_attribution(eq_df, btc_close, init_cash=10000.0)
+    yr_rets = _yearly_returns_from_equity(eq_df, init_cash=10000.0)
+
+    # 2. Clean CTA Parameter Plateau Grid (on 100% identical common dates) for Tab 3 Cluster Heatmap
+    common_dates, eff_start, _ = resolve_common_eval_dates(
+        panel, start_date=start_date, required_warmup_bars=105
+    )
+    grid_rows = []
+    if len(common_dates) > 0:
+        for sma_p in (30, 40, 50, 60, 75, 90):
+            for long_mode_lbl, is_btc_long in [("SpotBTC", True), ("SpotAlts", False)]:
+                for rank_lbl, rk_w, rk_m in [("Raw14d", 14, "raw"), ("RiskAdj30d", 30, "risk_adj")]:
+                    for bsk in (3, 6):
+                        c_g = replace(
+                            prod_cfg,
+                            sma_period=sma_p,
+                            long_btc_only=is_btc_long,
+                            alt_rank_window=rk_w,
+                            alt_rank_mode=rk_m,
+                            basket_size=bsk,
+                        )
+                        res_g = run_event_and_portfolio_study(
+                            panel, c_g, forced_eval_dates=common_dates, compute_ci=False
+                        )
+                        ps_g = res_g["portfolio_stats"]
+                        tr_g = float(ps_g.get("tot_ret_pct", 0.0))
+                        dd_g = float(ps_g.get("max_dd_pct", 0.0))
+                        grid_rows.append({
+                            "SMA": int(sma_p),
+                            "LongLeg": long_mode_lbl,
+                            "RankMode": rank_lbl,
+                            "Basket": int(bsk),
+                            "Total Return (%)": tr_g,
+                            "Ex-Top1 Return (%)": float(ps_g.get("ex_top1_tot_ret_pct", 0.0)),
+                            "Sharpe Ratio": float(ps_g.get("sharpe", 0.0)),
+                            "Calmar": round(tr_g / dd_g, 2) if dd_g > 1e-6 else 0.0,
+                            "Max Drawdown (%)": dd_g,
+                            "Win Rate (%)": float(ps_g.get("win_rate_pct", 0.0)),
+                            "Trades": int(ps_g.get("n_trades", 0)),
+                        })
+
+    grid_df = pd.DataFrame(grid_rows)
+    grid_path = os.path.join(backtest_out_dir, "grid_search_results.csv")
+    if not grid_df.empty:
+        grid_df.to_csv(grid_path, index=False)
+        print(f"Saved: {grid_path} ({len(grid_df)} CTA plateau combinations)")
+
+    # 3. SMA Plateau & BTC Attribution Table
+    plateau_df = run_sma_plateau_and_btc_attribution(
+        panel, start_date=start_date, archived_only=archived_only
+    )
+    if not plateau_df.empty:
+        plat_path = os.path.join(backtest_out_dir, "sma_plateau_btc_attribution.csv")
+        plateau_df.to_csv(plat_path, index=False)
+        print(f"Saved: {plat_path}")
+
+    tot_ret = float(pstats.get("tot_ret_pct", 0.0))
+    max_dd = float(pstats.get("max_dd_pct", 0.0))
+    calmar = round(tot_ret / max_dd, 2) if max_dd > 1e-6 else 0.0
+
     summary_payload = {
-        "strategy_mode": "short_only_basket_3_no_skew",
-        "basket_size": 3,
-        "best_sma": int(base_cfg.sma_period),
-        "best_lookback": int(base_cfg.roll_lookback),
-        "best_std_mult": base_cfg.std_mult,
-        "best_atr_mult": base_cfg.atr_mult,
-        "best_streak_limit": base_cfg.streak_limit,
-        "best_vol_filter": base_cfg.use_vol_filter,
+        "strategy_mode": "multi_sma_cta_3pockets_40_50_60",
+        "sma_pockets": [40, 50, 60],
+        "best_sma": 50,
+        "basket_size": 6,
+        "rank_window": 30,
+        "rank_mode": "risk_adj",
+        "target_ann_vol": 0.50,
+        "catastrophe_atr_mult": 4.0,
         "start_date": start_date,
-        "effective_eval_start": study["universe_quality"].get("effective_eval_start", start_date),
+        "effective_eval_start": ens.get("common_eval_start", start_date),
         "archived_only": archived_only,
-        "tot_ret_pct": float(pstats.get("tot_ret_pct", 0.0)),
+        "has_1h_stops": has_1h,
+        "has_funding_data": has_funding,
+        "tot_ret_pct": tot_ret,
         "ex_top1_tot_ret_pct": float(pstats.get("ex_top1_tot_ret_pct", 0.0)),
         "top1_trade_ret_pct": float(pstats.get("top1_trade_ret_pct", 0.0)),
-        "top1_pnl_share_pct": float(pstats.get("top1_pnl_share_pct", 0.0)),
         "sharpe": float(pstats.get("sharpe", 0.0)),
+        "calmar": calmar,
         "win_rate_pct": float(pstats.get("win_rate_pct", 0.0)),
-        "max_dd_pct": float(pstats.get("max_dd_pct", 0.0)),
+        "max_dd_pct": max_dd,
         "n_trades": int(pstats.get("n_trades", 0)),
-        "n_events": int(len(study["events_df"])),
-        "universe_quality": study["universe_quality"],
-        "ablation_meta": ablation_meta,
+        "funding_pnl_usd": float(pstats.get("funding_pnl_usd", 0.0)),
+        "btc_attribution": btc_attr,
+        "yearly_returns": yr_rets,
     }
     summary_path = os.path.join(backtest_out_dir, "backtest_summary.json")
     with open(summary_path, "w", encoding="utf-8") as f:
         json.dump(summary_payload, f, indent=4, ensure_ascii=False)
     print(f"Saved: {summary_path}")
 
-    if pf is not None and not pf.trades.records_readable.empty:
-        trades_path = os.path.join(backtest_out_dir, "trades_log.csv")
-        pf.trades.records_readable.to_csv(trades_path, index=False)
-        print(f"Saved: {trades_path}")
-
-    print("✅ Offline Research & Backtest completed successfully!")
+    print(
+        f"Done | 3-Pocket Ensemble (40/50/60): Ret={tot_ret:+.2f}% | "
+        f"Sharpe={summary_payload['sharpe']:.2f} | Calmar={calmar:.2f} | DD=-{max_dd:.1f}%"
+    )
     return summary_payload
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Run corrected Crypto Momentum backtest & event study.")
-    parser.add_argument("--start-date", default="2025-01-01", help="Evaluation start date (YYYY-MM-DD).")
+    parser = argparse.ArgumentParser(description="Run Crypto Momentum 3-Pocket Multi-SMA CTA Offline Backtest.")
+    parser.add_argument("--start-date", default="2023-01-01", help="Evaluation start date (YYYY-MM-DD).")
     parser.add_argument("--offline", action="store_true", help="Do not call Binance API; use local CSVs only.")
     parser.add_argument("--archived-only", action="store_true", help="Evaluate strictly on archived daily_universe.json days.")
     parser.add_argument("--top-n", type=int, default=20, help="Point-in-time Top-N universe size.")

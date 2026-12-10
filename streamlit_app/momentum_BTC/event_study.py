@@ -606,6 +606,28 @@ def build_point_in_time_universes(
             snap_src = snap_obj.get("source", "archived")
             valid_snap = [s for s in snap_syms if _is_tradable_on_d(s)]
             if top_n and top_n > 0:
+                if len(valid_snap) < int(top_n) and snap_src == "vision_zero_survivorship":
+                    # Extend Vision snapshot up to requested `top_n` using exact 30d rolling USDT quote volume across all 695 pairs
+                    vol_row = rolling_usdt_vol.loc[d]
+                    seen = set(valid_snap)
+                    extra_cands = [
+                        s for s in alt_cols
+                        if s not in seen and _is_tradable_on_d(s) and pd.notna(vol_row.get(s)) and vol_row[s] > 0
+                    ]
+                    if extra_cands:
+                        ranked_ext = vol_row[extra_cands].sort_values(ascending=False)
+                        valid_snap = valid_snap + ranked_ext.head(int(top_n) - len(valid_snap)).index.tolist()
+                elif len(valid_snap) < int(top_n) and len(snap_syms) < int(top_n):
+                    # When live archive stored Top-20 and caller tests Top-30/40/50, append remaining active coins by 30d USDT vol
+                    vol_row = rolling_usdt_vol.loc[d]
+                    seen = set(valid_snap)
+                    extra_cands = [
+                        s for s in alt_cols
+                        if s not in seen and _is_tradable_on_d(s) and pd.notna(vol_row.get(s)) and vol_row[s] > 0
+                    ]
+                    if extra_cands:
+                        ranked_ext = vol_row[extra_cands].sort_values(ascending=False)
+                        valid_snap = valid_snap + ranked_ext.head(int(top_n) - len(valid_snap)).index.tolist()
                 valid_snap = valid_snap[: int(top_n)]
             if valid_snap:
                 if snap_src == "vision_zero_survivorship":
