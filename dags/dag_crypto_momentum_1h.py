@@ -65,14 +65,14 @@ def task_fetch_1h_data(**kwargs):
 
 
 def task_check_1h_live_stops(**kwargs):
-    """Task 2: Monitor exact 1H ATR trailing stops on any open positions in data/crypto/state.json."""
+    """Task 2: Monitor exact 1H ATR catastrophe stops on any open positions in data/crypto/state.json."""
     from signals.generate_signals import evaluate_1h_intraday_stops
 
     print("=" * 60)
-    print("TASK 2 (1H): Checking intraday 1H ATR trailing stops on open positions...")
+    print("TASK 2 (1H): Checking intraday 1H ATR catastrophe stops (default 4.0x) on open positions...")
     print("=" * 60)
 
-    res = evaluate_1h_intraday_stops(atr_period=14, atr_mult=2.0)
+    res = evaluate_1h_intraday_stops(atr_period=14, atr_mult=4.0)
     print(f"1H Live Stop Check: checked={res.get('checked', 0)} positions, triggered={len(res.get('triggered', []))}")
     return len(res.get("triggered", []))
 

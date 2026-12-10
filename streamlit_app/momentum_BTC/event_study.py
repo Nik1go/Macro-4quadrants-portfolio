@@ -2229,3 +2229,108 @@ def run_2d_parameter_heatmap(
         "warmup_shifted": bool(warmup_shifted),
     }
     return grid_df, meta
+
+
+def run_multi_sma_ensemble_study(
+    panel: MarketPanel,
+    base_cfg: StrategyConfig,
+    smas: Tuple[int, ...] = (40, 50, 60),
+    weights: Optional[Tuple[float, ...]] = None,
+    init_cash: float = 10000.0,
+) -> dict:
+    """
+    First-class Multi-SMA Pocket Ensemble Backtester (default: 1/3 SMA40 + 1/3 SMA50 + 1/3 SMA60).
+
+    Each SMA pocket manages its own independent slice of initial capital (`w_k * init_cash`) on
+    100% IDENTICAL common evaluation dates (pre-aligned to `max(smas)` warmup).
+    Returns:
+      - `equity_df`: unified portfolio `Momentum_Equity` + per-pocket `Equity_SMA{k}` columns
+      - `trades_df`: unified chronological trade log with `pocket_sma` column and scaled USD PnL/funding
+      - `portfolio_stats`: unified portfolio metrics (Return, Sharpe, Max DD, Win Rate, Ex-Top1)
+      - `pocket_results`: per-SMA detailed results dict.
+    """
+    smas_tuple = tuple(int(s) for s in smas)
+    if not smas_tuple:
+        raise ValueError("`smas` must contain at least one SMA period.")
+
+    if weights is None:
+        w_arr = np.full(len(smas_tuple), 1.0 / float(len(smas_tuple)), dtype=float)
+    else:
+        if len(weights) != len(smas_tuple):
+            raise ValueError("`weights` length must match `smas` length.")
+        w_arr = np.array(weights, dtype=float)
+        w_arr = w_arr / max(1e-12, float(w_arr.sum()))
+
+    cfgs = [replace(base_cfg, sma_period=s) for s in smas_tuple]
+    max_warmup = max(c.max_warmup_bars() for c in cfgs)
+    common_dates, eff_start, warmup_shifted = resolve_common_eval_dates(
+        panel,
+        start_date=base_cfg.start_date,
+        end_date=base_cfg.end_date,
+        required_warmup_bars=max_warmup,
+    )
+    if len(common_dates) == 0:
+        return {
+            "smas": smas_tuple,
+            "weights": tuple(float(w) for w in w_arr),
+            "equity_df": pd.DataFrame(),
+            "trades_df": pd.DataFrame(),
+            "portfolio_stats": {},
+            "pocket_results": {},
+        }
+
+    pocket_results: Dict[int, dict] = {}
+    eq_cols: Dict[str, pd.Series] = {}
+    scaled_trades_list: List[pd.DataFrame] = []
+
+    for sma_p, w_k, c in zip(smas_tuple, w_arr, cfgs):
+        res = run_event_and_portfolio_study(panel, c, forced_eval_dates=common_dates, compute_ci=False)
+        pocket_results[sma_p] = res
+        eq_df = res["equity_df"]
+        if not eq_df.empty and "Momentum_Equity" in eq_df.columns:
+            # Each pocket starts at `w_k * init_cash` (engine baseline is 10000.0)
+            scale_factor = (float(w_k) * float(init_cash)) / 10000.0
+            eq_cols[f"Equity_SMA{sma_p}"] = eq_df["Momentum_Equity"].astype(float) * scale_factor
+
+        tdf = res["trades_df"]
+        if not tdf.empty:
+            tc = tdf.copy()
+            scale_factor = (float(w_k) * float(init_cash)) / 10000.0
+            tc["pocket_sma"] = int(sma_p)
+            tc["pocket_weight"] = round(float(w_k), 4)
+            for usd_col in ("notional_usd", "pnl_usd", "funding_pnl_usd"):
+                if usd_col in tc.columns:
+                    tc[usd_col] = (pd.to_numeric(tc[usd_col], errors="coerce") * scale_factor).round(2)
+            scaled_trades_list.append(tc)
+
+    if eq_cols:
+        comb_eq_df = pd.DataFrame(eq_cols).sort_index()
+        comb_eq_df.insert(0, "Momentum_Equity", comb_eq_df.sum(axis=1))
+    else:
+        comb_eq_df = pd.DataFrame()
+
+    if scaled_trades_list:
+        comb_trades = pd.concat(scaled_trades_list, ignore_index=True)
+        sort_cols = [c for c in ("entry_date", "exit_date", "pocket_sma", "symbol") if c in comb_trades.columns]
+        if sort_cols:
+            comb_trades = comb_trades.sort_values(sort_cols).reset_index(drop=True)
+    else:
+        comb_trades = pd.DataFrame()
+
+    comb_stats = compute_portfolio_metrics(comb_eq_df, comb_trades, init_cash=init_cash)
+    comb_stats["funding_pnl_usd"] = (
+        round(float(comb_trades["funding_pnl_usd"].sum()), 2)
+        if (not comb_trades.empty and "funding_pnl_usd" in comb_trades.columns)
+        else 0.0
+    )
+
+    return {
+        "smas": smas_tuple,
+        "weights": tuple(float(w) for w in w_arr),
+        "common_eval_start": eff_start.strftime("%Y-%m-%d"),
+        "warmup_shifted": bool(warmup_shifted),
+        "equity_df": comb_eq_df,
+        "trades_df": comb_trades,
+        "portfolio_stats": comb_stats,
+        "pocket_results": pocket_results,
+    }

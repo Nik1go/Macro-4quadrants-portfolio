@@ -33,10 +33,17 @@ if MOMENTUM_DIR not in sys.path:
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-# === Strategy Parameters ===
-SMA_PERIOD = 50
+# === Strategy Parameters (Validated Multi-SMA 3-Pocket CTA Architecture) ===
+SMA_POCKETS = (40, 50, 60)  # Equal-weight 1/3 SMA40 + 1/3 SMA50 + 1/3 SMA60 pockets
+SMA_PERIOD = 50             # Reference SMA for indicator logging
 ROLL_LOOKBACK = 120
-BASKET_SIZE = 3
+BASKET_SIZE = 6             # Up to 6 weakest Risk-Adjusted 30d Shorts per pocket in BEAR
+RANK_WINDOW = 30            # 30-day Risk-Adjusted Momentum (return / realized vol)
+TARGET_ANN_VOL = 0.50       # 50% annualized target vol (capped at 1.0x leverage)
+CATASTROPHE_ATR_MULT = 4.0  # Wide 1H catastrophe stop (monitored hourly by dag_crypto_momentum_1h)
+MIN_SHORT_FUNDING_ANN = -0.20
+USE_NEUTRAL_SPREAD = False  # Toggle True if --range-study validates neutral-day BTC/Alt spread
+NEUTRAL_SPREAD_GROSS = 1.0
 START_DATE = "2020-01-01"
 DRY_RUN = True  # Set to False to execute on Binance Testnet
 
@@ -140,36 +147,40 @@ def task_calc_indicators(**kwargs):
 
 
 def task_generate_signals(**kwargs):
-    """Task 3: Generate Long/Short trading signals."""
-    from indicators.calc_indicators import compute_all_indicators
-    from signals.generate_signals import generate_daily_signals
+    """Task 3: Generate Multi-SMA 3-Pocket CTA signals (1/3 SMA40 + 1/3 SMA50 + 1/3 SMA60)."""
+    from signals.generate_signals import generate_multi_sma_cta_signals
 
     print("=" * 60)
-    print(" TASK 3: Generating signals...")
+    print(f" TASK 3: Generating Multi-SMA CTA signals (pockets={SMA_POCKETS}, K={BASKET_SIZE}, VT={int(TARGET_ANN_VOL*100)}%)...")
     print("=" * 60)
 
-    indicators = compute_all_indicators(
-        sma_period=SMA_PERIOD,
-        roll_lookback=ROLL_LOOKBACK
+    report, state = generate_multi_sma_cta_signals(
+        smas=SMA_POCKETS,
+        basket_size=BASKET_SIZE,
+        rank_window=RANK_WINDOW,
+        target_ann_vol=TARGET_ANN_VOL,
+        catastrophe_atr_mult=CATASTROPHE_ATR_MULT,
+        min_short_funding_3d_ann=MIN_SHORT_FUNDING_ANN,
+        use_neutral_spread=USE_NEUTRAL_SPREAD,
+        neutral_spread_gross=NEUTRAL_SPREAD_GROSS,
     )
-    report, state = generate_daily_signals(indicators, basket_size=BASKET_SIZE)
 
-    # Log summary
-    print(f"\n Date: {report['date']}")
+    print(f"\n Date: {report['date']} | Regimes: {report.get('pocket_regimes')}")
     print(f" Exits: {len(report['exits'])}")
     for ex in report['exits']:
-        print(f"   → {ex['side'].upper()} EXIT {ex['symbol']} ({ex['reason']})")
+        print(f"   -> [SMA{ex.get('pocket_sma')}] {ex['side'].upper()} EXIT {ex['symbol']} ({ex['reason']})")
 
-    print(f"Entries: {len(report['entries'])}")
+    print(f" Entries: {len(report['entries'])}")
     for entry in report['entries']:
-        print(f"   → {entry['side'].upper()} ENTRY {entry['symbol']} @ ${entry['entry_price']:,.2f}")
+        print(
+            f"   -> [SMA{entry.get('pocket_sma')} | {entry.get('venue', '').upper()}] "
+            f"{entry['side'].upper()} ENTRY {entry['symbol']} @ ${entry['entry_price']:,.2f} (${entry['size_cash']:,.2f})"
+        )
 
-    print(f"Cash remaining: ${state['cash']:,.2f}")
-    print(f"Open positions: {len(state['positions'])}")
+    print(f" Cash remaining: ${state['cash']:,.2f} | Pockets: {state.get('pockets')}")
+    print(f" Open positions: {len(state['positions'])}")
 
-    # Push report path for next task
     kwargs['ti'].xcom_push(key='signal_report', value=report)
-
     return report
 
 

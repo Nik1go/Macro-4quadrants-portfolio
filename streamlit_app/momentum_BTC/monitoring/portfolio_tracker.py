@@ -75,7 +75,7 @@ def update_monitoring(signal_report, execution_log, indicators=None):
     data_dir = _get_crypto_data_dir()
     state = load_state()
 
-    # Get current prices for NAV calculation
+    # Get current prices for NAV calculation (including BTCUSDT for Spot Long BTC positions)
     current_prices = {}
     if indicators and "alt_usdt_closes" in indicators:
         closes = indicators["alt_usdt_closes"]
@@ -84,6 +84,12 @@ def update_monitoring(signal_report, execution_log, indicators=None):
             for col in closes.columns:
                 if pd.notna(last_row[col]):
                     current_prices[col] = float(last_row[col])
+    if indicators and "btc_close" in indicators and not indicators["btc_close"].empty:
+        last_btc = indicators["btc_close"].iloc[-1]
+        if pd.notna(last_btc):
+            current_prices["BTCUSDT"] = float(last_btc)
+    elif signal_report and signal_report.get("btc_close"):
+        current_prices["BTCUSDT"] = float(signal_report["btc_close"])
 
     nav = compute_nav(state, current_prices)
 
@@ -107,7 +113,7 @@ def update_monitoring(signal_report, execution_log, indicators=None):
         nav_df = pd.DataFrame([nav_entry])
 
     nav_df.to_csv(nav_history_path, index=False)
-    print(f"  📊 NAV updated: ${nav:,.2f} ({signal_report['date']})")
+    print(f"  NAV updated: ${nav:,.2f} ({signal_report['date']})")
 
     return nav
 

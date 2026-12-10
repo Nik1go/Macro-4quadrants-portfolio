@@ -454,12 +454,13 @@ def evaluate_1h_intraday_stops(
         hit_price = None
         hit_ts = None
         last_bar_ts = bars["timestamp"].iloc[-1]
+        eff_mult = float(pos.get("atr_mult", atr_mult))
 
         if side == "short":
             trough = float(pos.get("trough", pos["entry_price"]))
             for _, row in bars.iterrows():
                 o_h, h_h, l_h = float(row["open"]), float(row["high"]), float(row["low"])
-                stop_lvl = trough + float(atr_mult) * atr_val
+                stop_lvl = trough + eff_mult * atr_val
                 if h_h >= stop_lvl:
                     hit_price = max(o_h, stop_lvl)
                     hit_ts = row["timestamp"]
@@ -471,7 +472,7 @@ def evaluate_1h_intraday_stops(
             peak = float(pos.get("peak", pos["entry_price"]))
             for _, row in bars.iterrows():
                 o_h, h_h, l_h = float(row["open"]), float(row["high"]), float(row["low"])
-                stop_lvl = peak - float(atr_mult) * atr_val
+                stop_lvl = peak - eff_mult * atr_val
                 if l_h <= stop_lvl:
                     hit_price = min(o_h, stop_lvl)
                     hit_ts = row["timestamp"]
@@ -494,14 +495,22 @@ def evaluate_1h_intraday_stops(
 
             state["cash"] = float(state.get("cash", 0.0)) + exit_value
             state["realized_pnl"] = float(state.get("realized_pnl", 0.0)) + trade_pnl
+            pocket_sma = pos.get("pocket_sma")
+            if pocket_sma is not None and isinstance(state.get("pockets"), dict):
+                pk = str(pocket_sma)
+                if pk in state["pockets"]:
+                    state["pockets"][pk]["cash"] = float(state["pockets"][pk].get("cash", 0.0)) + exit_value
             state.setdefault("underperf_streaks", {}).pop(f"{symbol}_{side}", None)
 
+            stop_reason = "atr_catastrophe_stop_1h" if eff_mult >= 3.5 else "atr_trailing_stop_1h"
             event_rec = {
                 "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "stop_bar_utc": str(hit_ts),
                 "symbol": symbol,
                 "side": side,
-                "reason": "atr_trailing_stop_1h",
+                "pocket_sma": pocket_sma,
+                "atr_mult": eff_mult,
+                "reason": stop_reason,
                 "entry_price": round(entry_price, 8),
                 "exit_price": round(hit_price, 8),
                 "atr_14d": round(atr_val, 8),
@@ -531,3 +540,347 @@ def evaluate_1h_intraday_stops(
                 f.write(json.dumps(rec, default=str) + "\n")
 
     return {"checked": len(positions), "triggered": triggered}
+
+
+def generate_multi_sma_cta_signals(
+    panel=None,
+    state: dict = None,
+    smas=(40, 50, 60),
+    basket_size: int = 6,
+    rank_window: int = 30,
+    target_ann_vol: float = 0.50,
+    catastrophe_atr_mult: float = 4.0,
+    min_short_funding_3d_ann: float = -0.20,
+    use_neutral_spread: bool = False,
+    neutral_spread_gross: float = 1.0,
+    crypto_dir: str = None,
+    save_outputs: bool = True,
+):
+    """
+    Production Multi-SMA 3-Pocket CTA Signal Generator (default: 1/3 SMA40 + 1/3 SMA50 + 1/3 SMA60).
+
+    Architecture (100% aligned with `event_study.py` backtest):
+    - Divides portfolio capital equally across independent SMA pockets (`40`, `50`, `60`).
+    - Each pocket evaluates its own 3-State BTC regime on strictly CLOSED daily candles (`J-1`):
+      * BULL (`BTC > SMA` & `SMA_fast > SMA`, 2d): Long Spot `BTCUSDT` (`0%` funding, Vol Target 50%, max 1x).
+      * BEAR (`BTC < SMA` & `SMA_fast < SMA`, 2d): Short Perp Top-6 Weakest Alts (`ALT/BTC < SMA` 2d,
+        30d Risk-Adjusted Momentum `return/vol`, anti-squeeze funding >= -20% ann, Vol Target 50%).
+      * NEUTRAL (sideways / disagreement): 100% Cash (or Market-Neutral Spread `Long Spot BTC + Short Perp 6 Alts`
+        when `use_neutral_spread=True`).
+    - Daily structural exits (`btc_regime_exit` + `alt_btc_invalidation`) + 1H catastrophe stop (`4.0x ATR`).
+    """
+    import sys
+    parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if parent_dir not in sys.path:
+        sys.path.insert(0, parent_dir)
+    import event_study as es
+
+    c_dir = crypto_dir if crypto_dir is not None else _get_crypto_dir()
+    state_path = os.path.join(c_dir, "state.json")
+
+    if panel is None:
+        panel = es.load_market_panel(data_root=c_dir)
+
+    if state is None:
+        if os.path.exists(state_path):
+            with open(state_path, "r", encoding="utf-8") as f:
+                state = json.load(f)
+        else:
+            state = load_state()
+
+    smas_tuple = tuple(int(s) for s in smas)
+    sig_dt = panel.dates[-1]
+    signal_candle_str = sig_dt.strftime("%Y-%m-%d")
+    decision_utc_str = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    # Initialize independent pocket cash ledgers on first run (preserving existing total cash)
+    if "pockets" not in state or not isinstance(state["pockets"], dict) or not state["pockets"]:
+        per_pocket_cash = float(state.get("cash", 10000.0)) / float(len(smas_tuple))
+        state["pockets"] = {
+            str(s): {"cash": per_pocket_cash, "regime": "NEUTRAL"}
+            for s in smas_tuple
+        }
+    else:
+        for s in smas_tuple:
+            if str(s) not in state["pockets"]:
+                state["pockets"][str(s)] = {"cash": 0.0, "regime": "NEUTRAL"}
+
+    # Resolve active point-in-time Top-20 universe on `sig_dt`
+    univ_map, _ = es.build_point_in_time_universes(
+        panel, signal_dates=pd.DatetimeIndex([sig_dt]), top_n=20, require_btc_pair=True
+    )
+    active_univ, univ_source = univ_map.get(sig_dt, ([], "missing"))
+
+    btc_close_val = float(panel.usdt_close.at[sig_dt, "BTCUSDT"])
+    has_1h_dir = panel.hourly_data_dir is not None and os.path.isdir(panel.hourly_data_dir)
+    has_funding = panel.funding_daily is not None and not panel.funding_daily.empty
+
+    report = {
+        "date": signal_candle_str,
+        "signal_candle_date": signal_candle_str,
+        "decision_timestamp_utc": decision_utc_str,
+        "sizing_mode": f"multi_sma_cta_pockets_{'_'.join(str(s) for s in smas_tuple)}_vt{int(target_ann_vol * 100)}_cat{catastrophe_atr_mult}x",
+        "universe_source": univ_source,
+        "n_active_universe": len(active_univ),
+        "pocket_regimes": {},
+        "exits": [],
+        "entries": [],
+        "btc_close": btc_close_val if pd.notna(btc_close_val) else None,
+        "btc_sma": None,
+        "btc_ret_5d": None,
+    }
+
+    all_positions = list(state.get("positions", []))
+    kept_positions = []
+
+    # Keep any untracked legacy positions outside pocket_sma untouched until manually closed
+    for pos in all_positions:
+        if pos.get("pocket_sma") is None:
+            kept_positions.append(pos)
+
+    for sma_p in smas_tuple:
+        pk = str(sma_p)
+        pocket_cash = float(state["pockets"][pk].get("cash", 0.0))
+        pocket_positions = [p for p in all_positions if p.get("pocket_sma") == sma_p]
+
+        cfg = es.StrategyConfig(
+            start_date=signal_candle_str,
+            allow_long=True,
+            allow_short=True,
+            basket_size=int(basket_size),
+            long_btc_only=True,
+            entry_mode="regime_3state",
+            exit_mode="catastrophe_plus_regime",
+            sma_period=int(sma_p),
+            alt_rank_window=int(rank_window),
+            alt_rank_mode="risk_adj",
+            use_skew_filter=False,
+            use_vol_filter=False,
+            use_btc_move_filter=False,
+            use_btc_trend_filter=True,
+            use_alt_btc_filter=True,
+            use_confirm_days=True,
+            use_alt_ranking=True,
+            use_atr_stop=True,
+            use_hourly_stops=has_1h_dir,
+            catastrophe_atr_mult=float(catastrophe_atr_mult),
+            use_basket_stop=False,
+            use_vol_targeting=True,
+            target_ann_vol=float(target_ann_vol),
+            use_funding_pnl=has_funding,
+            spot_long_zero_funding=True,
+            use_funding_filter=has_funding,
+            min_short_funding_3d_ann=float(min_short_funding_3d_ann),
+            use_neutral_spread=bool(use_neutral_spread),
+            neutral_spread_gross=float(neutral_spread_gross),
+        )
+        ind = es._precompute_indicators_for_config(panel, cfg)
+
+        is_bull = bool(ind["btc_regime_bull"].at[sig_dt])
+        is_bear = bool(ind["btc_regime_bear"].at[sig_dt])
+        regime_name = "BULL" if is_bull else ("BEAR" if is_bear else "NEUTRAL")
+        state["pockets"][pk]["regime"] = regime_name
+        btc_sma_v = float(ind["btc_sma"].at[sig_dt]) if pd.notna(ind["btc_sma"].at[sig_dt]) else None
+        report["pocket_regimes"][pk] = {
+            "regime": regime_name,
+            "btc_sma": round(btc_sma_v, 2) if btc_sma_v is not None else None,
+        }
+        if sma_p == smas_tuple[len(smas_tuple) // 2]:
+            report["btc_sma"] = btc_sma_v
+            if pd.notna(ind["btc_ret"].at[sig_dt]):
+                report["btc_ret_5d"] = float(ind["btc_ret"].at[sig_dt])
+
+        # STEP 1 (Pocket): Daily Structural Exits on closed candle `sig_dt`
+        surviving_pocket = []
+        for pos in pocket_positions:
+            psym = pos["symbol"]
+            pside = pos["side"]
+            is_sp = bool(pos.get("is_spread", False))
+            fresh_sig = bool(panel.fresh_usdt.at[sig_dt, psym]) if psym in panel.fresh_usdt.columns else False
+
+            exit_reason = None
+            if not fresh_sig:
+                exit_reason = "stale_or_delisted_protection"
+            else:
+                cur_close = float(panel.usdt_close.at[sig_dt, psym])
+                if pside == "long":
+                    pos["peak"] = max(float(pos.get("peak", cur_close)), cur_close)
+                else:
+                    pos["trough"] = min(float(pos.get("trough", cur_close)), cur_close)
+
+                if is_sp:
+                    if is_bull or is_bear:
+                        exit_reason = "neutral_spread_regime_exit"
+                else:
+                    if pside == "long" and bool(ind["btc_exit_bull"].at[sig_dt]):
+                        exit_reason = "btc_regime_exit"
+                    elif pside == "short" and bool(ind["btc_exit_bear"].at[sig_dt]):
+                        exit_reason = "btc_regime_exit"
+
+                if exit_reason is None and pside == "short":
+                    bsym_pos = psym[:-4] + "BTC"
+                    if bsym_pos in ind["alt_btc_above"].columns and bool(ind["alt_btc_above"].at[sig_dt, bsym_pos]):
+                        exit_reason = "alt_btc_invalidation"
+
+                # Daily catastrophe fallback only when 1H Parquet bars are unavailable for `psym`
+                has_1h_sym = has_1h_dir and os.path.exists(os.path.join(panel.hourly_data_dir, f"{psym}.parquet"))
+                if exit_reason is None and not has_1h_sym and psym in ind["alt_atr"].columns:
+                    atr_v = ind["alt_atr"].at[sig_dt, psym]
+                    if pd.notna(atr_v) and atr_v > 0:
+                        if pside == "long" and cur_close < (pos["peak"] - float(catastrophe_atr_mult) * atr_v):
+                            exit_reason = "atr_catastrophe_stop"
+                        elif pside == "short" and cur_close > (pos["trough"] + float(catastrophe_atr_mult) * atr_v):
+                            exit_reason = "atr_catastrophe_stop"
+
+            if exit_reason is not None:
+                entry_price = float(pos.get("entry_price", 0.0))
+                qty = float(pos.get("qty", 0.0))
+                if psym in panel.usdt_close.columns:
+                    valid_s = panel.usdt_close[psym].loc[:sig_dt].dropna()
+                    exit_price = float(valid_s.iloc[-1]) if not valid_s.empty else entry_price
+                else:
+                    exit_price = entry_price
+
+                trade_pnl = (exit_price - entry_price) * qty if pside == "long" else (entry_price - exit_price) * qty
+                exit_value = max(0.0, entry_price * qty + trade_pnl)
+                pocket_cash += exit_value
+                state["realized_pnl"] = float(state.get("realized_pnl", 0.0)) + trade_pnl
+
+                report["exits"].append({
+                    "symbol": psym,
+                    "side": pside,
+                    "pocket_sma": sma_p,
+                    "venue": pos.get("venue", "spot" if pside == "long" else "perp"),
+                    "reason": exit_reason,
+                    "entry_price": round(entry_price, 8),
+                    "exit_price": round(exit_price, 8),
+                    "qty": round(qty, 6),
+                    "trade_pnl": round(trade_pnl, 4),
+                    "exit_value": round(exit_value, 4),
+                })
+            else:
+                surviving_pocket.append(pos)
+
+        pocket_positions = surviving_pocket
+
+        # Helper: select eligible weakest Short alts for BEAR or NEUTRAL spread
+        def _select_short_alts(held_set):
+            elig = []
+            for sym in active_univ:
+                if sym in held_set:
+                    continue
+                if not bool(panel.fresh_usdt.at[sig_dt, sym]):
+                    continue
+                bsym = sym[:-4] + "BTC"
+                if bsym not in ind["alt_btc_below"].columns or not bool(ind["alt_btc_below"].at[sig_dt, bsym]):
+                    continue
+                if has_funding and not ind["funding_3d_ann"].empty and sym in ind["funding_3d_ann"].columns:
+                    f3 = ind["funding_3d_ann"].at[sig_dt, sym]
+                    if pd.notna(f3) and float(f3) < float(min_short_funding_3d_ann):
+                        continue
+                rk = ind["alt_rank_ret"].at[sig_dt, sym] if sym in ind["alt_rank_ret"].columns else np.nan
+                if pd.isna(rk):
+                    continue
+                elig.append((sym, float(rk)))
+            elig.sort(key=lambda x: x[1], reverse=False)
+            return elig
+
+        def _pocket_equity() -> float:
+            eq = pocket_cash
+            for p in pocket_positions:
+                eq += float(p.get("entry_price", 0.0)) * float(p.get("qty", 0.0))
+            return max(1.0, eq)
+
+        def _vol_scalar(sym: str) -> float:
+            if sym in ind["alt_ann_vol"].columns and sig_dt in ind["alt_ann_vol"].index:
+                av = ind["alt_ann_vol"].at[sig_dt, sym]
+                if pd.notna(av) and float(av) > 0.05:
+                    return min(1.0, float(target_ann_vol) / float(av))
+            return 1.0
+
+        def _open_pocket_pos(sym: str, side: str, notional: float, is_sp: bool, rank_score: float = 0.0):
+            nonlocal pocket_cash
+            if notional <= 1.0 or notional > pocket_cash + 1e-6:
+                return
+            notional = min(notional, pocket_cash)
+            px = float(panel.usdt_close.at[sig_dt, sym])
+            if pd.isna(px) or px <= 0:
+                return
+            qty = notional / px
+            pocket_cash -= notional
+            venue = "spot" if side == "long" else "perp"
+            pos_obj = {
+                "symbol": sym,
+                "side": side,
+                "pocket_sma": sma_p,
+                "venue": venue,
+                "is_spread": bool(is_sp),
+                "atr_mult": float(catastrophe_atr_mult),
+                "entry_price": px,
+                "qty": qty,
+                "entry_date": signal_candle_str,
+                "peak": px,
+                "trough": px,
+            }
+            pocket_positions.append(pos_obj)
+            report["entries"].append({
+                "symbol": sym,
+                "side": side,
+                "pocket_sma": sma_p,
+                "venue": venue,
+                "is_spread": bool(is_sp),
+                "entry_price": round(px, 8),
+                "price_reference": f"closed_candle_{signal_candle_str}_23h59_utc",
+                "qty": round(qty, 6),
+                "size_cash": round(notional, 2),
+                "rank_score_30d_risk_adj": round(rank_score, 4),
+                "entry_date": signal_candle_str,
+            })
+
+        # STEP 2 (Pocket): Entries per 3-State Regime
+        if is_bull and pocket_cash > 1.0:
+            has_btc = any(p["symbol"] == "BTCUSDT" and p["side"] == "long" for p in pocket_positions)
+            if not has_btc and bool(panel.fresh_usdt.at[sig_dt, "BTCUSDT"]):
+                alloc = min(pocket_cash, _pocket_equity() * _vol_scalar("BTCUSDT"))
+                _open_pocket_pos("BTCUSDT", "long", alloc, is_sp=False)
+
+        elif is_bear and pocket_cash > 1.0:
+            held_s = {p["symbol"] for p in pocket_positions if p["side"] == "short"}
+            free_slots = max(0, int(basket_size) - len(held_s))
+            if free_slots > 0:
+                picks = _select_short_alts(held_s)[:free_slots]
+                pk_eq = _pocket_equity()
+                for sym, rk in picks:
+                    alloc = min(pocket_cash, (pk_eq / float(basket_size)) * _vol_scalar(sym))
+                    _open_pocket_pos(sym, "short", alloc, is_sp=False, rank_score=rk)
+
+        elif use_neutral_spread and (not is_bull) and (not is_bear) and not any(not p.get("is_spread", False) for p in pocket_positions):
+            held_sp_s = {p["symbol"] for p in pocket_positions if p.get("is_spread", False) and p["side"] == "short"}
+            has_sp_btc = any(p.get("is_spread", False) and p["symbol"] == "BTCUSDT" and p["side"] == "long" for p in pocket_positions)
+            free_sp = max(0, int(basket_size) - len(held_sp_s))
+            picks = _select_short_alts(held_sp_s)[:free_sp]
+            if (picks or held_sp_s) and pocket_cash > 1.0 and bool(panel.fresh_usdt.at[sig_dt, "BTCUSDT"]):
+                leg_budget = 0.5 * float(neutral_spread_gross) * _pocket_equity()
+                if not has_sp_btc:
+                    _open_pocket_pos("BTCUSDT", "long", min(pocket_cash, leg_budget * _vol_scalar("BTCUSDT")), is_sp=True)
+                for sym, rk in picks:
+                    _open_pocket_pos(sym, "short", min(pocket_cash, (leg_budget / float(basket_size)) * _vol_scalar(sym)), is_sp=True, rank_score=rk)
+
+        state["pockets"][pk]["cash"] = round(pocket_cash, 6)
+        kept_positions.extend(pocket_positions)
+
+    state["positions"] = kept_positions
+    state["cash"] = round(sum(float(v.get("cash", 0.0)) for v in state["pockets"].values()), 6)
+    state["strategy_mode"] = "multi_sma_cta_3pockets"
+
+    if save_outputs:
+        signals_dir = os.path.join(c_dir, "signals")
+        os.makedirs(signals_dir, exist_ok=True)
+        signal_path = os.path.join(signals_dir, f"{signal_candle_str}.json")
+        with open(signal_path, "w", encoding="utf-8") as f:
+            json.dump(report, f, indent=2, default=str)
+        os.makedirs(os.path.dirname(state_path), exist_ok=True)
+        with open(state_path, "w", encoding="utf-8") as f:
+            json.dump(state, f, indent=2, default=str)
+
+    return report, state

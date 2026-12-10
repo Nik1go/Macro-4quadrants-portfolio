@@ -1362,6 +1362,135 @@ class TestHourlyStopsFundingAndWalkForward(unittest.TestCase):
         self.assertIn("R9_Ens_40_50_60_Plus_NeutralSpread_Full", set(rng_df["variant"]))
         self.assertIn("R11_Blend_70pct_Ens405060_30pct_AlwaysOnSpread", set(rng_df["variant"]))
 
+    def test_multi_sma_3pocket_ensemble_backtest_and_live_signals(self):
+        import event_study as es
+        from signals.generate_signals import generate_multi_sma_cta_signals, evaluate_1h_intraday_stops
+
+        # 200 days: 110d clean Bull (BTC rallies) -> 90d clean Bear (BTC drops, ALT crashes faster)
+        dates = pd.date_range("2024-01-01", periods=200, freq="D")
+        btc_c = np.concatenate([
+            np.linspace(40000.0, 72000.0, 110),
+            np.linspace(71000.0, 38000.0, 90),
+        ])
+        alt_c = np.concatenate([
+            np.linspace(100.0, 190.0, 110),
+            np.linspace(185.0, 45.0, 90),
+        ])
+        usdt_close = pd.DataFrame({"BTCUSDT": btc_c, "SOLUSDT": alt_c}, index=dates)
+        usdt_open = usdt_close.shift(1).bfill()
+        usdt_high = np.maximum(usdt_open, usdt_close) * 1.005
+        usdt_low = np.minimum(usdt_open, usdt_close) * 0.995
+        usdt_qvol = pd.DataFrame({"BTCUSDT": 1e9, "SOLUSDT": 8e7}, index=dates)
+        fresh_u = pd.DataFrame(True, index=dates, columns=usdt_close.columns)
+        alt_btc = pd.DataFrame({"SOLBTC": alt_c / btc_c}, index=dates)
+        fresh_b = pd.DataFrame(True, index=dates, columns=alt_btc.columns)
+
+        panel = es.MarketPanel(
+            dates=dates,
+            usdt_open=usdt_open,
+            usdt_high=usdt_high,
+            usdt_low=usdt_low,
+            usdt_close=usdt_close,
+            usdt_quote_vol=usdt_qvol,
+            fresh_usdt=fresh_u,
+            alt_btc_close=alt_btc,
+            fresh_btc=fresh_b,
+            daily_universe={},
+        )
+
+        # 1) Backtest Multi-SMA 3-pocket engine (`1/3 SMA40 + 1/3 SMA50 + 1/3 SMA60`)
+        base_cfg = es.StrategyConfig(
+            start_date="2024-03-15",
+            allow_long=True,
+            allow_short=True,
+            basket_size=6,
+            long_btc_only=True,
+            entry_mode="regime_3state",
+            exit_mode="catastrophe_plus_regime",
+            alt_rank_window=30,
+            alt_rank_mode="risk_adj",
+            use_vol_filter=False,
+            use_basket_stop=False,
+            use_vol_targeting=True,
+            target_ann_vol=0.50,
+            use_hourly_stops=False,
+        )
+        ens_res = es.run_multi_sma_ensemble_study(panel, base_cfg, smas=(40, 50, 60))
+        self.assertIn("Momentum_Equity", ens_res["equity_df"].columns)
+        self.assertIn("Equity_SMA40", ens_res["equity_df"].columns)
+        self.assertIn("Equity_SMA50", ens_res["equity_df"].columns)
+        self.assertIn("Equity_SMA60", ens_res["equity_df"].columns)
+        self.assertEqual(set(ens_res["trades_df"]["pocket_sma"]), {40, 50, 60})
+        self.assertGreater(ens_res["portfolio_stats"]["tot_ret_pct"], 0.0)
+
+        # 2) Live 3-pocket CTA signal generator on Bull end-of-panel (day 105) -> 3 Spot Long BTC entries
+        bull_panel = es.MarketPanel(
+            dates=dates[:105],
+            usdt_open=usdt_open.iloc[:105],
+            usdt_high=usdt_high.iloc[:105],
+            usdt_low=usdt_low.iloc[:105],
+            usdt_close=usdt_close.iloc[:105],
+            usdt_quote_vol=usdt_qvol.iloc[:105],
+            fresh_usdt=fresh_u.iloc[:105],
+            alt_btc_close=alt_btc.iloc[:105],
+            fresh_btc=fresh_b.iloc[:105],
+            daily_universe={},
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            crypto_dir = os.path.join(tmp, "crypto")
+            os.makedirs(crypto_dir, exist_ok=True)
+            init_state = {"positions": [], "cash": 9000.0, "initial_cash": 9000.0, "realized_pnl": 0.0, "underperf_streaks": {}}
+            rep_bull, st_bull = generate_multi_sma_cta_signals(
+                panel=bull_panel, state=init_state, smas=(40, 50, 60), crypto_dir=crypto_dir, save_outputs=True
+            )
+            self.assertEqual(len(rep_bull["entries"]), 3)
+            self.assertEqual({e["pocket_sma"] for e in rep_bull["entries"]}, {40, 50, 60})
+            self.assertEqual({e["symbol"] for e in rep_bull["entries"]}, {"BTCUSDT"})
+            self.assertEqual({e["venue"] for e in rep_bull["entries"]}, {"spot"})
+            self.assertEqual({p["atr_mult"] for p in st_bull["positions"]}, {4.0})
+
+            # 3) Live 3-pocket CTA on Bear end-of-panel (day 200) -> exits all 3 BTC longs and opens Short SOLUSDT
+            rep_bear, st_bear = generate_multi_sma_cta_signals(
+                panel=panel, state=st_bull, smas=(40, 50, 60), crypto_dir=crypto_dir, save_outputs=True
+            )
+            self.assertEqual(len(rep_bear["exits"]), 3)
+            self.assertEqual(len(rep_bear["entries"]), 3)
+            self.assertEqual({e["symbol"] for e in rep_bear["entries"]}, {"SOLUSDT"})
+            self.assertEqual({e["side"] for e in rep_bear["entries"]}, {"short"})
+            self.assertEqual({e["venue"] for e in rep_bear["entries"]}, {"perp"})
+
+            # 4) Verify 1H stop respects per-position atr_mult=4.0 and credits pocket cash when triggered
+            alt_u_daily = os.path.join(crypto_dir, "ALT_USDT")
+            alt_u_1h = os.path.join(tmp, "crypto_1h", "ALT_USDT")
+            os.makedirs(alt_u_daily, exist_ok=True)
+            os.makedirs(alt_u_1h, exist_ok=True)
+            pd.DataFrame({
+                "date": dates[-25:],
+                "open": np.full(25, 45.0), "high": np.full(25, 46.0), "low": np.full(25, 44.0), "close": np.full(25, 45.0),
+                "volume": np.full(25, 10000.0),
+            }).to_csv(os.path.join(alt_u_daily, "SOLUSDT.csv"), index=False)  # ATR = 2.0 -> 4xATR stop = 45 + 8 = 53
+            # Bar 1 spikes to 50 (would hit 2xATR=49, must NOT hit 4xATR=53); Bar 2 spikes to 54 (MUST hit 4xATR=53)
+            next_day = dates[-1] + pd.Timedelta(days=1)
+            pd.DataFrame({
+                "timestamp": pd.date_range(next_day, periods=2, freq="h"),
+                "open": [45.0, 48.0], "high": [50.0, 54.0], "low": [45.0, 47.0], "close": [48.0, 52.0],
+                "volume": [1000.0, 1000.0], "quote_volume": [48000.0, 52000.0],
+            }).to_parquet(os.path.join(alt_u_1h, "SOLUSDT.parquet"), index=False)
+
+            cash_before = st_bear["cash"]
+            stop_res = evaluate_1h_intraday_stops(crypto_dir=crypto_dir, hourly_usdt_dir=alt_u_1h, atr_period=14, atr_mult=2.0)
+            self.assertEqual(len(stop_res["triggered"]), 3)
+            self.assertEqual(stop_res["triggered"][0]["exit_price"], 53.0)  # proved 4.0x ATR used, not 2.0x!
+            self.assertEqual(stop_res["triggered"][0]["reason"], "atr_catastrophe_stop_1h")
+            with open(os.path.join(crypto_dir, "state.json"), "r", encoding="utf-8") as f:
+                st_after = json.load(f)
+            self.assertGreater(st_after["cash"], cash_before)
+            self.assertAlmostEqual(
+                st_after["cash"],
+                sum(v["cash"] for v in st_after["pockets"].values()),
+                places=3,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
