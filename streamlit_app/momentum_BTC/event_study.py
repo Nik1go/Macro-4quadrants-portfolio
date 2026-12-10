@@ -58,7 +58,7 @@ class StrategyConfig:
     use_alt_ranking: bool = True
 
     # Entry window & threshold parameters
-    entry_mode: str = "impulse"  # "impulse", "donchian", "dual_sma", "regime_3state", "multi_horizon"
+    entry_mode: str = "impulse"  # "impulse", "donchian", "dual_sma", "regime_3state", "multi_horizon", "always_on_spread"
     donchian_window: int = 20
     sma_period: int = 50
     alt_btc_sma_period: Optional[int] = None  # Defaults to sma_period if None
@@ -78,6 +78,8 @@ class StrategyConfig:
     alt_rank_window: int = 3
     alt_rank_mode: str = "raw"  # "raw" (pct_change) or "risk_adj" (return / realized vol = Sharpe rank)
     long_btc_only: bool = False  # If True, Bull regime allocates directly to Long BTCUSDT instead of alts
+    use_neutral_spread: bool = False  # In regime_3state NEUTRAL days, hold market-neutral Long Spot BTC + Short Perp Weakest Alts
+    neutral_spread_gross: float = 1.0  # Gross capital budget of neutral/always-on spread (1.0 = 50% BTC + 50% Alts, vol-targeted)
 
     # Exit parameters (multi-slot portfolio simulation)
     exit_mode: str = "atr_trailing"  # "atr_trailing", "catastrophe_plus_regime", "asymmetric_structural", "daily_swing_invalidation", "alt_btc_invalidation"
@@ -1108,8 +1110,15 @@ def run_event_and_portfolio_study(
                     if open_pos["streak"] >= int(cfg.streak_limit):
                         exit_reason = "basket_underperf_stop"
 
-                # BTC trend / 3-state / multi-horizon consensus regime exit
-                if exit_reason is None and cfg.use_btc_trend_exit:
+                # BTC trend / 3-state / multi-horizon / spread regime exit
+                is_spread_pos = bool(open_pos.get("is_spread", False))
+                if exit_reason is None and is_spread_pos:
+                    if cfg.entry_mode == "regime_3state":
+                        # Close neutral spread cleanly as soon as a directional BULL or BEAR regime starts
+                        if bool(ind["btc_regime_bull"].at[sig_dt]) or bool(ind["btc_regime_bear"].at[sig_dt]):
+                            exit_reason = "neutral_spread_regime_exit"
+                    # For `always_on_spread`, never exit on BTC directional regime
+                elif exit_reason is None and cfg.use_btc_trend_exit:
                     if cfg.entry_mode == "multi_horizon":
                         if pside == "long" and bool(ind["mh_exit_bull"].at[sig_dt]):
                             exit_reason = "btc_regime_exit"
@@ -1133,6 +1142,7 @@ def run_event_and_portfolio_study(
                         exit_reason = "alt_btc_invalidation"
                     elif (
                         pside == "long"
+                        and not is_spread_pos
                         and cfg.exit_mode != "asymmetric_structural"
                         and bsym_pos in ind["alt_btc_below"].columns
                         and bool(ind["alt_btc_below"].at[sig_dt, bsym_pos])
@@ -1182,7 +1192,137 @@ def run_event_and_portfolio_study(
         # ── 2. EVENT DETECTION ON `sig_dt` (observable at `exec_dt 00:05 UTC`) ──
         skip_for_archive_mode = cfg.archived_only and (univ_source != "archived")
 
-        if not skip_for_archive_mode and len(active_univ) > 0:
+        # ── 2a. MARKET-NEUTRAL SPREAD MODE (Always-On OR during regime_3state NEUTRAL days) ──
+        is_always_on_spread = (cfg.entry_mode == "always_on_spread")
+        is_neutral_spread_day = (
+            cfg.entry_mode == "regime_3state"
+            and cfg.use_neutral_spread
+            and not bool(ind["btc_regime_bull"].at[sig_dt])
+            and not bool(ind["btc_regime_bear"].at[sig_dt])
+            and not any(not p.get("is_spread", False) for p in open_positions)
+        )
+        if not skip_for_archive_mode and len(active_univ) > 0 and (is_always_on_spread or is_neutral_spread_day):
+            if bool(panel.fresh_usdt.at[sig_dt, "BTCUSDT"]) and bool(panel.fresh_usdt.at[exec_dt, "BTCUSDT"]):
+                spread_short_elig = []
+                for sym in active_univ:
+                    if not bool(panel.fresh_usdt.at[sig_dt, sym]) or not bool(panel.fresh_usdt.at[exec_dt, sym]):
+                        continue
+                    if cfg.use_alt_btc_filter:
+                        bsym = sym[:-4] + "BTC"
+                        if bsym not in ind["alt_btc_below"].columns or not bool(ind["alt_btc_below"].at[sig_dt, bsym]):
+                            continue
+                    if cfg.use_funding_filter and not ind["funding_3d_ann"].empty and sym in ind["funding_3d_ann"].columns:
+                        f3_ann = ind["funding_3d_ann"].at[sig_dt, sym]
+                        if pd.notna(f3_ann) and float(f3_ann) < float(cfg.min_short_funding_3d_ann):
+                            continue
+                    rk_val = ind["alt_rank_ret"].at[sig_dt, sym] if sym in ind["alt_rank_ret"].columns else np.nan
+                    if cfg.use_alt_ranking and pd.isna(rk_val):
+                        continue
+                    spread_short_elig.append((sym, float(rk_val) if pd.notna(rk_val) else 0.0))
+
+                if cfg.use_alt_ranking:
+                    spread_short_elig.sort(key=lambda x: x[1], reverse=False)
+                selected_sp_shorts = [x[0] for x in spread_short_elig[:basket_slots]]
+
+                held_sp_shorts = {p["symbol"] for p in open_positions if p.get("is_spread", False) and p["side"] == "short"}
+                has_sp_btc_long = any(p.get("is_spread", False) and p["symbol"] == "BTCUSDT" and p["side"] == "long" for p in open_positions)
+                free_sp_short_slots = max(0, basket_slots - len(held_sp_shorts))
+                new_sp_shorts = [s for s in selected_sp_shorts if s not in held_sp_shorts][:free_sp_short_slots]
+
+                # Never hold a naked Long BTC spread leg if 0 Short alt legs remain open or eligible
+                if not held_sp_shorts and not new_sp_shorts and has_sp_btc_long:
+                    kept = []
+                    for open_pos in open_positions:
+                        if open_pos.get("is_spread", False) and open_pos["symbol"] == "BTCUSDT":
+                            bo = float(panel.usdt_open.at[exec_dt, "BTCUSDT"])
+                            bh = float(panel.usdt_high.at[exec_dt, "BTCUSDT"])
+                            bl = float(panel.usdt_low.at[exec_dt, "BTCUSDT"])
+                            ex_px, _ = _modeled_entry_price("short", bo, bh, bl, cfg.exec_delay_mode, cfg.delay_bps)
+                            _close_position(open_pos, exec_dt, ex_px, "spread_no_short_leg")
+                        else:
+                            kept.append(open_pos)
+                    open_positions = kept
+                    has_sp_btc_long = False
+
+                if (new_sp_shorts or held_sp_shorts) and equity_cash > 1.0:
+                    cur_pf_eq = equity_cash + sum(p["notional"] for p in open_positions)
+                    leg_budget = 0.5 * float(cfg.neutral_spread_gross) * cur_pf_eq
+
+                    # 1) Open Long Spot BTC leg if not already held (vol-targeted -> auto-beta-balanced vs alts)
+                    if not has_sp_btc_long:
+                        bo = float(panel.usdt_open.at[exec_dt, "BTCUSDT"])
+                        bh = float(panel.usdt_high.at[exec_dt, "BTCUSDT"])
+                        bl = float(panel.usdt_low.at[exec_dt, "BTCUSDT"])
+                        be, _ = _modeled_entry_price("long", bo, bh, bl, cfg.exec_delay_mode, cfg.delay_bps)
+                        if pd.notna(be) and be > 0:
+                            btc_alloc = leg_budget
+                            if cfg.use_vol_targeting and "BTCUSDT" in ind["alt_ann_vol"].columns and sig_dt in ind["alt_ann_vol"].index:
+                                bvol = ind["alt_ann_vol"].at[sig_dt, "BTCUSDT"]
+                                if pd.notna(bvol) and float(bvol) > 0.05:
+                                    btc_alloc = leg_budget * min(1.0, float(cfg.target_ann_vol) / float(bvol))
+                            btc_alloc = min(btc_alloc, equity_cash)
+                            if btc_alloc > 1.0:
+                                equity_cash -= btc_alloc
+                                has_1h_b = has_hourly_root and (_get_symbol_1h_bars_by_day(panel, "BTCUSDT", cfg.hourly_data_root) is not None)
+                                c_btc_ex = float(panel.usdt_close.at[exec_dt, "BTCUSDT"])
+                                open_positions.append({
+                                    "event_id": None,
+                                    "symbol": "BTCUSDT",
+                                    "side": "long",
+                                    "is_spread": True,
+                                    "signal_dt": sig_dt,
+                                    "entry_dt": exec_dt,
+                                    "entry_idx": exec_idx,
+                                    "raw_entry_px": bo,
+                                    "modeled_entry_px": be,
+                                    "notional": btc_alloc,
+                                    "funding_pnl_usd": 0.0,
+                                    "portfolio_equity_at_entry": max(1.0, cur_pf_eq),
+                                    "peak": be if has_1h_b else max(be, c_btc_ex),
+                                    "trough": be if has_1h_b else min(be, c_btc_ex),
+                                    "streak": 0,
+                                    "univ_source": univ_source,
+                                })
+
+                    # 2) Open new Short Perp alt legs (up to `basket_slots`, vol-targeted per alt)
+                    for psym in new_sp_shorts:
+                        so = float(panel.usdt_open.at[exec_dt, psym])
+                        sh = float(panel.usdt_high.at[exec_dt, psym])
+                        sl = float(panel.usdt_low.at[exec_dt, psym])
+                        se, _ = _modeled_entry_price("short", so, sh, sl, cfg.exec_delay_mode, cfg.delay_bps)
+                        if pd.isna(se) or se <= 0:
+                            continue
+                        s_alloc = leg_budget / float(basket_slots)
+                        if cfg.use_vol_targeting and psym in ind["alt_ann_vol"].columns and sig_dt in ind["alt_ann_vol"].index:
+                            avol = ind["alt_ann_vol"].at[sig_dt, psym]
+                            if pd.notna(avol) and float(avol) > 0.05:
+                                s_alloc = (leg_budget / float(basket_slots)) * min(1.0, float(cfg.target_ann_vol) / float(avol))
+                        s_alloc = min(s_alloc, equity_cash)
+                        if s_alloc <= 1.0:
+                            continue
+                        equity_cash -= s_alloc
+                        has_1h_p = has_hourly_root and (_get_symbol_1h_bars_by_day(panel, psym, cfg.hourly_data_root) is not None)
+                        c_exec = float(panel.usdt_close.at[exec_dt, psym])
+                        open_positions.append({
+                            "event_id": None,
+                            "symbol": psym,
+                            "side": "short",
+                            "is_spread": True,
+                            "signal_dt": sig_dt,
+                            "entry_dt": exec_dt,
+                            "entry_idx": exec_idx,
+                            "raw_entry_px": so,
+                            "modeled_entry_px": se,
+                            "notional": s_alloc,
+                            "funding_pnl_usd": 0.0,
+                            "portfolio_equity_at_entry": max(1.0, cur_pf_eq),
+                            "peak": se if has_1h_p else max(se, c_exec),
+                            "trough": se if has_1h_p else min(se, c_exec),
+                            "streak": 0,
+                            "univ_source": univ_source,
+                        })
+
+        if not skip_for_archive_mode and len(active_univ) > 0 and not is_always_on_spread:
             btc_r = ind["btc_ret"].at[sig_dt]
             btc_m = ind["btc_median"].at[sig_dt]
             btc_sd = ind["btc_std"].at[sig_dt]

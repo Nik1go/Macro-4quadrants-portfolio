@@ -1292,6 +1292,76 @@ class TestHourlyStopsFundingAndWalkForward(unittest.TestCase):
         self.assertIn("down_cap_pct", plat_df.columns)
         self.assertAlmostEqual(float(plat_df.iloc[0]["beta_btc"]), 1.0, places=3)
 
+    def test_market_neutral_range_spread_and_ensemble_40_50_60(self):
+        import event_study as es
+        import research_walkforward as rwf
+
+        # 180 days: BTC ranges sideways around 60k while WEAKUSDT steadily bleeds (-50%) against BTC
+        dates = pd.date_range("2024-01-01", periods=180, freq="D")
+        btc_c = 60000.0 + 2500.0 * np.sin(np.arange(180) * 0.22)
+        weak_alt = np.linspace(100.0, 45.0, 180)
+
+        usdt_close = pd.DataFrame({"BTCUSDT": btc_c, "WEAKUSDT": weak_alt}, index=dates)
+        usdt_open = usdt_close.shift(1).bfill()
+        usdt_high = np.maximum(usdt_open, usdt_close) * 1.004
+        usdt_low = np.minimum(usdt_open, usdt_close) * 0.996
+        usdt_qvol = pd.DataFrame({"BTCUSDT": 1e9, "WEAKUSDT": 5e7}, index=dates)
+        fresh_u = pd.DataFrame(True, index=dates, columns=usdt_close.columns)
+        alt_btc = pd.DataFrame({"WEAKBTC": weak_alt / btc_c}, index=dates)
+        fresh_b = pd.DataFrame(True, index=dates, columns=alt_btc.columns)
+        funding_daily = pd.DataFrame({"BTCUSDT": 0.0004, "WEAKUSDT": 0.0005}, index=dates)
+
+        panel = es.MarketPanel(
+            dates=dates,
+            usdt_open=usdt_open,
+            usdt_high=usdt_high,
+            usdt_low=usdt_low,
+            usdt_close=usdt_close,
+            usdt_quote_vol=usdt_qvol,
+            fresh_usdt=fresh_u,
+            alt_btc_close=alt_btc,
+            fresh_btc=fresh_b,
+            daily_universe={},
+            funding_daily=funding_daily,
+        )
+
+        # 1) Always-on market-neutral spread holds Long Spot BTC (0% funding) + Short Perp WEAKUSDT (+funding) and profits in range
+        cfg_ao = es.StrategyConfig(
+            start_date="2024-03-20",
+            allow_long=True,
+            allow_short=True,
+            entry_mode="always_on_spread",
+            exit_mode="catastrophe_plus_regime",
+            sma_period=40,
+            alt_rank_window=20,
+            alt_rank_mode="risk_adj",
+            use_vol_filter=False,
+            use_basket_stop=False,
+            use_hourly_stops=False,
+            use_vol_targeting=True,
+            target_ann_vol=0.50,
+            use_funding_pnl=True,
+            spot_long_zero_funding=True,
+            basket_size=1,
+        )
+        res_ao = es.run_event_and_portfolio_study(panel, cfg_ao, compute_ci=False)
+        tdf_ao = res_ao["trades_df"]
+        self.assertIn("BTCUSDT", set(tdf_ao["symbol"]))
+        self.assertIn("WEAKUSDT", set(tdf_ao["symbol"]))
+        # Spot BTC Long pays 0 funding; Perp WEAKUSDT Short receives positive funding
+        btc_fund = float(tdf_ao.loc[tdf_ao["symbol"] == "BTCUSDT", "funding_pnl_usd"].sum())
+        alt_fund = float(tdf_ao.loc[tdf_ao["symbol"] == "WEAKUSDT", "funding_pnl_usd"].sum())
+        self.assertEqual(btc_fund, 0.0)
+        self.assertGreater(alt_fund, 0.0)
+        self.assertGreater(res_ao["portfolio_stats"]["tot_ret_pct"], 0.0)
+
+        # 2) Full Range Spread & Ensemble 40/50/60 study returns all 13 rows (BTC B&H + R1..R12)
+        rng_df = rwf.run_range_spread_and_ensemble_study(panel, start_date="2024-03-20")
+        self.assertEqual(len(rng_df), 13)
+        self.assertIn("R4_M12_Ensemble_40_50_60_TrendOnly", set(rng_df["variant"]))
+        self.assertIn("R9_Ens_40_50_60_Plus_NeutralSpread_Full", set(rng_df["variant"]))
+        self.assertIn("R11_Blend_70pct_Ens405060_30pct_AlwaysOnSpread", set(rng_df["variant"]))
+
 
 if __name__ == "__main__":
     unittest.main()

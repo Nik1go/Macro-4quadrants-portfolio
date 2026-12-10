@@ -923,6 +923,188 @@ def run_sma_plateau_and_btc_attribution(
     return pd.DataFrame(rows)
 
 
+def _blend_equity_curves(
+    weighted_curves: List[Tuple[float, pd.DataFrame]],
+    init_cash: float = 10000.0,
+) -> pd.DataFrame:
+    """Blend daily returns of multiple equity curves with static portfolio weights."""
+    cols = []
+    weights = []
+    for idx, (w, eq_df) in enumerate(weighted_curves):
+        if eq_df is None or eq_df.empty or "Momentum_Equity" not in eq_df.columns:
+            continue
+        se = eq_df["Momentum_Equity"].astype(float)
+        sr = se.pct_change()
+        sr.iloc[0] = (se.iloc[0] / float(init_cash)) - 1.0
+        cols.append(sr.rename(f"c{idx}"))
+        weights.append(float(w))
+    if not cols:
+        return pd.DataFrame()
+    mat = pd.concat(cols, axis=1).dropna()
+    if mat.empty:
+        return pd.DataFrame()
+    w_arr = np.array(weights, dtype=float)
+    w_arr = w_arr / max(1e-12, float(w_arr.sum()))
+    port_ret = pd.Series(mat.values @ w_arr, index=mat.index)
+    port_eq = float(init_cash) * (1.0 + port_ret).cumprod()
+    return pd.DataFrame({"Momentum_Equity": port_eq})
+
+
+def run_range_spread_and_ensemble_study(
+    panel: es.MarketPanel,
+    start_date: str,
+    end_date: Optional[str] = None,
+    archived_only: bool = False,
+    init_cash: float = 10000.0,
+) -> pd.DataFrame:
+    """
+    Evaluate:
+    1) Core Plateau Static Ensemble (`1/3 SMA40 + 1/3 SMA50 + 1/3 SMA60`) on M12 (`Long Spot BTC / Short Perp 6 RiskAdj30 Alts`)
+    2) Standalone Market-Neutral Spread (`Long Spot BTC + Short Perp 6 Weakest Alts` 365d/yr)
+    3) M12 Trend + Market-Neutral Spread ONLY during `NEUTRAL / CASH` range days (Full & Half risk)
+    4) Institutional 2-sleeve portfolio blends (`70% Trend Ensemble + 30% Always-On Spread`, and `70% Trend Ensemble + 30% Spot BTC`).
+    All variants are aligned on 100% IDENTICAL common evaluation dates with full BTC Alpha/Beta attribution.
+    """
+    has_1h = panel.hourly_data_dir is not None and os.path.isdir(panel.hourly_data_dir)
+    has_funding = panel.funding_daily is not None and not panel.funding_daily.empty
+
+    common_dates, _, _ = es.resolve_common_eval_dates(
+        panel,
+        start_date=start_date,
+        end_date=end_date,
+        required_warmup_bars=75,
+    )
+    if len(common_dates) == 0:
+        return pd.DataFrame()
+
+    btc_close = panel.usdt_close["BTCUSDT"]
+    btc_sub = btc_close.reindex(common_dates).dropna()
+    btc_eq_df = pd.DataFrame({"Momentum_Equity": float(init_cash) * (btc_sub / float(btc_sub.iloc[0]))})
+
+    base_m12 = es.StrategyConfig(
+        start_date=start_date,
+        end_date=end_date,
+        archived_only=archived_only,
+        allow_long=True,
+        allow_short=True,
+        basket_size=6,
+        long_btc_only=True,
+        alt_rank_window=30,
+        alt_rank_mode="risk_adj",
+        use_skew_filter=False,
+        use_vol_filter=False,
+        use_btc_move_filter=False,
+        use_btc_trend_filter=True,
+        use_alt_btc_filter=True,
+        use_confirm_days=True,
+        use_alt_ranking=True,
+        entry_mode="regime_3state",
+        exit_mode="catastrophe_plus_regime",
+        use_atr_stop=True,
+        use_hourly_stops=has_1h,
+        catastrophe_atr_mult=4.0,
+        use_basket_stop=False,
+        use_vol_targeting=True,
+        target_ann_vol=0.50,
+        use_funding_pnl=has_funding,
+        spot_long_zero_funding=True,
+        use_funding_filter=has_funding,
+        min_short_funding_3d_ann=-0.20,
+    )
+
+    def _summarize_curve(label: str, eq_df: pd.DataFrame, res: Optional[dict] = None) -> dict:
+        if res is not None:
+            row = _extract_row(label, res)
+            row.pop("n_1h_stops", None)
+        else:
+            st = es.compute_portfolio_metrics(eq_df, pd.DataFrame(), init_cash=init_cash)
+            tr = float(st.get("tot_ret_pct", 0.0))
+            dd = float(st.get("max_dd_pct", 0.0))
+            row = {
+                "variant": label,
+                "total_return_pct": tr,
+                "sharpe": st.get("sharpe", 0.0),
+                "calmar": round(tr / dd, 2) if dd > 1e-6 else 0.0,
+                "max_dd_pct": dd,
+                "n_trades": np.nan,
+                "win_rate_pct": np.nan,
+                "profit_factor": np.nan,
+                "ex_top1_return_pct": np.nan,
+                "funding_pnl_usd": np.nan,
+            }
+        row.update(compute_btc_benchmark_attribution(eq_df, btc_close, init_cash=init_cash))
+        row.update(_yearly_returns_from_equity(eq_df, init_cash=init_cash))
+        return row
+
+    rows: List[dict] = [_summarize_curve("0_Benchmark_BTC_BuyAndHold", btc_eq_df)]
+
+    # 1) Core Trend-Only SMA 40, 50, 60 + Static Ensemble 40/50/60
+    trend_eqs: Dict[int, pd.DataFrame] = {}
+    for idx_s, sma_p in enumerate((40, 50, 60), 1):
+        res = es.run_event_and_portfolio_study(
+            panel, replace(base_m12, sma_period=sma_p), forced_eval_dates=common_dates, compute_ci=False
+        )
+        trend_eqs[sma_p] = res["equity_df"]
+        rows.append(_summarize_curve(f"R{idx_s}_M12_SMA{sma_p}_TrendOnly", res["equity_df"], res))
+
+    ens_trend_eq = _blend_equity_curves([(1.0, trend_eqs[40]), (1.0, trend_eqs[50]), (1.0, trend_eqs[60])], init_cash=init_cash)
+    rows.append(_summarize_curve("R4_M12_Ensemble_40_50_60_TrendOnly", ens_trend_eq))
+
+    # 2) Standalone Always-On Market-Neutral Spread (Long Spot BTC + Short Perp 6 Weakest Alts, 365d/yr)
+    res_ao50 = es.run_event_and_portfolio_study(
+        panel,
+        replace(base_m12, entry_mode="always_on_spread", sma_period=50, neutral_spread_gross=1.0),
+        forced_eval_dates=common_dates,
+        compute_ci=False,
+    )
+    rows.append(_summarize_curve("R5_AlwaysOn_Spread_SMA50", res_ao50["equity_df"], res_ao50))
+
+    res_ao60 = es.run_event_and_portfolio_study(
+        panel,
+        replace(base_m12, entry_mode="always_on_spread", sma_period=60, neutral_spread_gross=1.0),
+        forced_eval_dates=common_dates,
+        compute_ci=False,
+    )
+    rows.append(_summarize_curve("R6_AlwaysOn_Spread_SMA60", res_ao60["equity_df"], res_ao60))
+
+    # 3) M12 Trend + Market-Neutral Spread ONLY during NEUTRAL/CASH days (Full gross=1.0 & Half gross=0.5)
+    sp_full_eqs: Dict[int, pd.DataFrame] = {}
+    sp_half_eqs: Dict[int, pd.DataFrame] = {}
+    for sma_p in (40, 50, 60):
+        res_f = es.run_event_and_portfolio_study(
+            panel,
+            replace(base_m12, sma_period=sma_p, use_neutral_spread=True, neutral_spread_gross=1.0),
+            forced_eval_dates=common_dates,
+            compute_ci=False,
+        )
+        res_h = es.run_event_and_portfolio_study(
+            panel,
+            replace(base_m12, sma_period=sma_p, use_neutral_spread=True, neutral_spread_gross=0.5),
+            forced_eval_dates=common_dates,
+            compute_ci=False,
+        )
+        sp_full_eqs[sma_p] = res_f["equity_df"]
+        sp_half_eqs[sma_p] = res_h["equity_df"]
+        if sma_p == 50:
+            rows.append(_summarize_curve("R7_M12_SMA50_Plus_NeutralSpread_Full", res_f["equity_df"], res_f))
+            rows.append(_summarize_curve("R8_M12_SMA50_Plus_NeutralSpread_Half", res_h["equity_df"], res_h))
+
+    ens_sp_full_eq = _blend_equity_curves([(1.0, sp_full_eqs[40]), (1.0, sp_full_eqs[50]), (1.0, sp_full_eqs[60])], init_cash=init_cash)
+    rows.append(_summarize_curve("R9_Ens_40_50_60_Plus_NeutralSpread_Full", ens_sp_full_eq))
+
+    ens_sp_half_eq = _blend_equity_curves([(1.0, sp_half_eqs[40]), (1.0, sp_half_eqs[50]), (1.0, sp_half_eqs[60])], init_cash=init_cash)
+    rows.append(_summarize_curve("R10_Ens_40_50_60_Plus_NeutralSpread_Half", ens_sp_half_eq))
+
+    # 4) Institutional Multi-Sleeve Blends
+    blend_ao = _blend_equity_curves([(0.70, ens_trend_eq), (0.30, res_ao50["equity_df"])], init_cash=init_cash)
+    rows.append(_summarize_curve("R11_Blend_70pct_Ens405060_30pct_AlwaysOnSpread", blend_ao))
+
+    blend_btc = _blend_equity_curves([(0.70, ens_trend_eq), (0.30, btc_eq_df)], init_cash=init_cash)
+    rows.append(_summarize_curve("R12_Blend_70pct_Ens405060_30pct_SpotBTC", blend_btc))
+
+    return pd.DataFrame(rows)
+
+
 def _candidate_grid() -> List[Dict[str, object]]:
     """
     Compact, economically grounded Multi-Horizon CTA Walk-Forward grid (12 configs).
@@ -1271,8 +1453,9 @@ def run_full_walkforward_suite(
     skip_walkforward: bool = False,
     cta_only: bool = False,
     sma_plateau_only: bool = False,
+    range_study_only: bool = False,
 ) -> Dict[str, object]:
-    """Run studies (Horizons, Tool Selection, Futures Ablation, Multi-Horizon CTA, SMA Plateau, Strict Walk-Forward) and save outputs."""
+    """Run studies (Horizons, Tool Selection, Futures Ablation, Multi-Horizon CTA, SMA Plateau, Range Spread, Walk-Forward)."""
     if data_dir is not None and os.path.exists(os.path.join(data_dir, "prices_usdt_daily.csv")):
         panel = load_panel_from_export_dir(data_dir)
     else:
@@ -1306,8 +1489,10 @@ def run_full_walkforward_suite(
     futures_df = pd.DataFrame()
     cta_df = pd.DataFrame()
     plateau_df = pd.DataFrame()
+    range_df = pd.DataFrame()
+    focused_mode = cta_only or sma_plateau_only or range_study_only
 
-    if not cta_only and not sma_plateau_only:
+    if not focused_mode:
         base_cfg = es.StrategyConfig(
             start_date=start_date,
             end_date=end_date,
@@ -1320,41 +1505,48 @@ def run_full_walkforward_suite(
             use_funding_pnl=has_funding,
         )
 
-        print("\n[1/6] Running Altcoin Ranking Horizon Sweep (3d / 7d / 14d / 21d / 30d)...")
+        print("\n[1/7] Running Altcoin Ranking Horizon Sweep (3d / 7d / 14d / 21d / 30d)...")
         horizon_df = run_horizon_sweep(panel, base_cfg)
         print(horizon_df.to_string(index=False))
 
-        print("\n[2/6] Running Isolated Tool Selection Study (vs Passive Benchmarks)...")
+        print("\n[2/7] Running Isolated Tool Selection Study (vs Passive Benchmarks)...")
         tools_df, _ = run_tool_selection_study(
             panel, start_date=start_date, end_date=end_date, archived_only=archived_only
         )
         print(tools_df.to_string(index=False))
 
-        print("\n[3/6] Running Futures Derivatives Ablation (Crowded-Long Funding, Whales, Retails, OI)...")
+        print("\n[3/7] Running Futures Derivatives Ablation (Crowded-Long Funding, Whales, Retails, OI)...")
         futures_df = run_futures_derivatives_ablation(
             panel, start_date=start_date, end_date=end_date, archived_only=archived_only
         )
         print(futures_df.to_string(index=False))
 
-    if not sma_plateau_only:
-        print("\n[4/6] Running Multi-Horizon CTA Consensus & Risk-Adjusted Momentum Study (M0..M12, Spot-Long / Perp-Short)...")
+    if cta_only or not focused_mode:
+        print("\n[4/7] Running Multi-Horizon CTA Consensus & Risk-Adjusted Momentum Study (M0..M12, Spot-Long / Perp-Short)...")
         cta_df = run_multi_horizon_cta_study(
             panel, start_date=start_date, end_date=end_date, archived_only=archived_only
         )
         print(cta_df.to_string(index=False))
 
-    if sma_plateau_only or (not cta_only):
-        print("\n[5/6] Running SMA Stability Plateau (30..90), Multi-SMA Ensemble & BTC Alpha/Beta Attribution...")
+    if sma_plateau_only or not focused_mode:
+        print("\n[5/7] Running SMA Stability Plateau (30..90), Multi-SMA Ensemble & BTC Alpha/Beta Attribution...")
         plateau_df = run_sma_plateau_and_btc_attribution(
             panel, start_date=start_date, end_date=end_date, archived_only=archived_only
         )
         print(plateau_df.to_string(index=False))
 
-    if skip_walkforward or cta_only or sma_plateau_only:
+    if range_study_only or not focused_mode:
+        print("\n[6/7] Running Ensemble 40/50/60 & Market-Neutral Range Spread Study (R1..R12)...")
+        range_df = run_range_spread_and_ensemble_study(
+            panel, start_date=start_date, end_date=end_date, archived_only=archived_only
+        )
+        print(range_df.to_string(index=False))
+
+    if skip_walkforward or focused_mode:
         wf_res: Dict[str, object] = {"skipped": True, "oos_stats": {}, "oos_benchmark_stats": {}, "dsr": {}}
-        print("\n[6/6] Walk-Forward skipped.")
+        print("\n[7/7] Walk-Forward skipped.")
     else:
-        print("\n[6/6] Running Strict Chronological Walk-Forward Parameter Selection (12-config CTA Grid, Blind OOS)...")
+        print("\n[7/7] Running Strict Chronological Walk-Forward Parameter Selection (12-config CTA Grid, Blind OOS)...")
         wf_res = run_strict_walk_forward(
             panel, start_date=start_date, end_date=end_date, archived_only=archived_only
         )
@@ -1378,6 +1570,8 @@ def run_full_walkforward_suite(
         cta_df.to_csv(os.path.join(output_dir, "multi_horizon_cta.csv"), index=False)
     if not plateau_df.empty:
         plateau_df.to_csv(os.path.join(output_dir, "sma_plateau_btc_attribution.csv"), index=False)
+    if not range_df.empty:
+        range_df.to_csv(os.path.join(output_dir, "range_spread_ensemble_study.csv"), index=False)
     if isinstance(wf_res.get("folds_df"), pd.DataFrame) and not wf_res["folds_df"].empty:
         wf_res["folds_df"].to_csv(os.path.join(output_dir, "walkforward_folds.csv"), index=False)
     if isinstance(wf_res.get("oos_equity_df"), pd.DataFrame) and not wf_res["oos_equity_df"].empty:
@@ -1407,13 +1601,14 @@ def run_full_walkforward_suite(
         "futures_df": futures_df,
         "cta_df": cta_df,
         "plateau_df": plateau_df,
+        "range_df": range_df,
         "walkforward": wf_res,
         "output_dir": output_dir,
     }
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Horizon Extension, Tool Selection, Multi-Horizon CTA, SMA Plateau & Strict Walk-Forward Suite")
+    parser = argparse.ArgumentParser(description="Horizon Extension, Tool Selection, Multi-Horizon CTA, SMA Plateau, Range Spread & Walk-Forward Suite")
     parser.add_argument("--data-dir", default=None, help="Optional path to daily data/crypto directory")
     parser.add_argument("--hourly-dir", default=None, help="Optional path to data/crypto_1h/ALT_USDT")
     parser.add_argument("--futures-dir", default=None, help="Optional path to data/crypto_futures")
@@ -1423,6 +1618,7 @@ def main():
     parser.add_argument("--skip-walkforward", action="store_true", help="Run all ablations without Walk-Forward")
     parser.add_argument("--cta-only", action="store_true", help="Run ONLY the Multi-Horizon CTA M0..M12 study (fast ~45s)")
     parser.add_argument("--sma-plateau", action="store_true", help="Run ONLY the SMA Stability Plateau (30..90) + BTC Alpha/Beta Attribution (fast ~45s)")
+    parser.add_argument("--range-study", action="store_true", help="Run ONLY the Ensemble 40/50/60 & Market-Neutral Range Spread study R1..R12 (fast ~45s)")
     parser.add_argument("--output-dir", default=None)
     args = parser.parse_args()
 
@@ -1437,6 +1633,7 @@ def main():
         skip_walkforward=args.skip_walkforward,
         cta_only=args.cta_only,
         sma_plateau_only=args.sma_plateau,
+        range_study_only=args.range_study,
     )
 
 
