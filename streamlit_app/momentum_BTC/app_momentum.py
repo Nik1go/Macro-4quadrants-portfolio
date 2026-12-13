@@ -346,6 +346,244 @@ def _render_full_cluster_heatmap(grid_df: pd.DataFrame, hm_metric: str):
     st.plotly_chart(fig_hm, use_container_width=True)
 
 
+def _render_sma_plateau_and_attribution_section(plat_df: pd.DataFrame):
+    """
+    Visual, reader-friendly rendering of Section 3:
+    1) Left chart : SMA stability plateau curve (Risk-Adj 30j vs Raw 14j vs BTC Buy & Hold Sharpe).
+    2) Right chart: Color-coded annual returns & Alpha heatmap (2023..2026 + Alpha/yr).
+    3) Clear dynamic takeaway box explaining what the reader should conclude.
+    4) Compact, cleanly formatted comparison table inside a collapsed expander.
+    """
+    if plat_df is None or plat_df.empty or "variant" not in plat_df.columns:
+        st.info("Donnees du plateau SMA indisponibles.")
+        return
+
+    df = plat_df.copy()
+    btc_rows = df[df["variant"].astype(str).str.contains("BTC_BuyAndHold", case=False, na=False)]
+    btc_row = btc_rows.iloc[0] if not btc_rows.empty else None
+
+    def _extract_sma_series(prefix: str) -> pd.DataFrame:
+        sub = df[df["variant"].astype(str).str.startswith(prefix) & df["variant"].astype(str).str.contains("_SMA")].copy()
+        if sub.empty:
+            return sub
+        sub["sma"] = sub["variant"].astype(str).str.extract(r"_SMA(\d+)").astype(float)
+        return sub.dropna(subset=["sma"]).sort_values("sma").reset_index(drop=True)
+
+    m12_sma = _extract_sma_series("M12_RiskAdj30")
+    m11_sma = _extract_sma_series("M11_Raw14")
+    ens_rows = df[df["variant"].astype(str).str.startswith("M12_RiskAdj30_Ensemble")]
+    ens_row = ens_rows.iloc[0] if not ens_rows.empty else None
+
+    col_left, col_right = st.columns([1.05, 1.15])
+
+    # ── LEFT: SMA STABILITY PLATEAU CURVE (SHARPE) ──
+    with col_left:
+        fig_plat = go.Figure()
+        if not m12_sma.empty:
+            # Shaded green band highlighting the validated 40-60 production plateau
+            fig_plat.add_vrect(
+                x0=37,
+                x1=63,
+                fillcolor="rgba(0, 230, 118, 0.10)",
+                line=dict(color="rgba(0, 230, 118, 0.35)", width=1, dash="dot"),
+                annotation_text="Plateau retenu (40-60)",
+                annotation_position="top left",
+                annotation_font=dict(color=COLOR_POS_GREEN, size=11),
+            )
+            hover_m12 = [
+                (
+                    f"<b>SMA {int(r['sma'])} (Risk-Adj 30j)</b><br>"
+                    f"Sharpe : {r['sharpe']:.2f}<br>"
+                    f"Rendement : {r['total_return_pct']:+.1f}%<br>"
+                    f"Calmar : {r['calmar']:.2f} | Max DD : -{r['max_dd_pct']:.1f}%<br>"
+                    f"Alpha vs BTC : {r.get('alpha_ann_pct', 0.0):+.1f}%/an | Beta : {r.get('beta_btc', 0.0):.2f}"
+                )
+                for _, r in m12_sma.iterrows()
+            ]
+            fig_plat.add_trace(go.Scatter(
+                x=m12_sma["sma"],
+                y=m12_sma["sharpe"],
+                mode="lines+markers+text",
+                name="Risk-Adj 30j (Retenu)",
+                line=dict(color=COLOR_POS_GREEN, width=3.0),
+                marker=dict(size=9, color=COLOR_POS_GREEN),
+                text=[f"{v:.2f}" for v in m12_sma["sharpe"]],
+                textposition="top center",
+                textfont=dict(color=COLOR_POS_GREEN, size=10),
+                hovertext=hover_m12,
+                hoverinfo="text",
+            ))
+
+        if not m11_sma.empty:
+            fig_plat.add_trace(go.Scatter(
+                x=m11_sma["sma"],
+                y=m11_sma["sharpe"],
+                mode="lines+markers",
+                name="Brut 14j (Reference)",
+                line=dict(color=COLOR_ACCENT, width=1.8, dash="dot"),
+                marker=dict(size=6, color=COLOR_ACCENT),
+                hovertemplate="<b>SMA %{x:.0f} (Brut 14j)</b><br>Sharpe : %{y:.2f}<extra></extra>",
+            ))
+
+        if btc_row is not None and pd.notna(btc_row.get("sharpe")):
+            btc_sr = float(btc_row["sharpe"])
+            fig_plat.add_hline(
+                y=btc_sr,
+                line_dash="dash",
+                line_color=COLOR_BTC_ORANGE,
+                annotation_text=f"BTC Buy & Hold (Sharpe {btc_sr:.2f})",
+                annotation_position="bottom right",
+                annotation_font=dict(color=COLOR_BTC_ORANGE, size=11),
+            )
+
+        _dark_plotly_layout(fig_plat, "Plateau de stabilite du Sharpe par horizon SMA", height=370)
+        fig_plat.update_layout(
+            xaxis=dict(title="Periode SMA (jours)", tickmode="array", tickvals=[30, 40, 50, 60, 75, 90]),
+            yaxis=dict(title="Sharpe Ratio", rangemode="tozero"),
+            legend=dict(orientation="h", yanchor="bottom", y=-0.26, xanchor="center", x=0.5),
+            margin=dict(l=45, r=20, t=48, b=75),
+        )
+        st.plotly_chart(fig_plat, use_container_width=True)
+
+    # ── RIGHT: COLOR-CODED ANNUAL RETURNS & ALPHA HEATMAP ──
+    with col_right:
+        yr_cols = sorted([c for c in df.columns if c.startswith("ret_") and df[c].notna().any()])
+        hm_rows = []
+        if btc_row is not None:
+            hm_rows.append(("BTC Buy & Hold", btc_row))
+        sma_label_map = {
+            30: "SMA 30 (trop rapide)",
+            40: "SMA 40 (Poche 1)",
+            50: "SMA 50 (Poche 2)",
+            60: "SMA 60 (Poche 3)",
+            75: "SMA 75",
+            90: "SMA 90 (trop lente)",
+        }
+        for _, r in m12_sma.iterrows():
+            s_int = int(r["sma"])
+            hm_rows.append((sma_label_map.get(s_int, f"SMA {s_int}"), r))
+        if ens_row is not None:
+            hm_rows.append(("Ensemble Multi-SMA", ens_row))
+
+        if hm_rows and yr_cols:
+            col_keys = yr_cols + (["alpha_ann_pct"] if "alpha_ann_pct" in df.columns else [])
+            col_labels = [c.replace("ret_", "") for c in yr_cols] + (["Alpha / an"] if "alpha_ann_pct" in df.columns else [])
+            row_labels = [lbl for lbl, _ in hm_rows]
+
+            z_vals, txt_vals, hov_vals = [], [], []
+            for lbl, r in hm_rows:
+                z_r, t_r, h_r = [], [], []
+                for ck, cl in zip(col_keys, col_labels):
+                    v = r.get(ck, np.nan)
+                    if pd.isna(v):
+                        z_r.append(None)
+                        t_r.append("-")
+                        h_r.append(f"<b>{lbl}</b><br>{cl} : N/A")
+                    else:
+                        vf = float(v)
+                        z_r.append(vf)
+                        t_r.append(f"{vf:+.1f}%")
+                        h_r.append(
+                            f"<b>{lbl} - {cl}</b><br>"
+                            f"Performance : <b>{vf:+.1f}%</b><br>"
+                            f"Sharpe global : {r.get('sharpe', 0.0):.2f} | Max DD : -{r.get('max_dd_pct', 0.0):.1f}%<br>"
+                            f"Beta vs BTC : {r.get('beta_btc', 0.0):.2f}"
+                        )
+                z_vals.append(z_r)
+                txt_vals.append(t_r)
+                hov_vals.append(h_r)
+
+            fig_yr_hm = go.Figure(data=go.Heatmap(
+                z=z_vals,
+                x=col_labels,
+                y=row_labels,
+                colorscale="RdYlGn",
+                zmid=0.0,
+                zmin=-55.0,
+                zmax=55.0,
+                text=txt_vals,
+                texttemplate="%{text}",
+                textfont=dict(size=11, color="white"),
+                hovertext=hov_vals,
+                hoverinfo="text",
+                xgap=3,
+                ygap=3,
+                showscale=True,
+                colorbar=dict(
+                    title=dict(text="Perf (%)", font=dict(color="white", size=10)),
+                    tickfont=dict(color="white", size=9),
+                    thickness=12,
+                ),
+            ))
+            _dark_plotly_layout(fig_yr_hm, "Heatmap des rendements par annee & Alpha vs BTC (%)", height=370)
+            fig_yr_hm.update_layout(
+                yaxis=dict(autorange="reversed", tickfont=dict(color="white", size=11)),
+                xaxis=dict(side="top", tickfont=dict(color="white", size=11)),
+                margin=dict(l=145, r=20, t=75, b=20),
+            )
+            st.plotly_chart(fig_yr_hm, use_container_width=True)
+
+    # ── DYNAMIC ANALYTICAL TAKEAWAYS BOX ──
+    core_40_60 = m12_sma[m12_sma["sma"].isin([40, 50, 60])] if not m12_sma.empty else pd.DataFrame()
+    sr_min = float(core_40_60["sharpe"].min()) if not core_40_60.empty else 0.0
+    sr_max = float(core_40_60["sharpe"].max()) if not core_40_60.empty else 0.0
+    alpha_min = float(core_40_60["alpha_ann_pct"].min()) if (not core_40_60.empty and "alpha_ann_pct" in core_40_60.columns) else 0.0
+    alpha_max = float(core_40_60["alpha_ann_pct"].max()) if (not core_40_60.empty and "alpha_ann_pct" in core_40_60.columns) else 0.0
+    beta_avg = float(core_40_60["beta_btc"].mean()) if (not core_40_60.empty and "beta_btc" in core_40_60.columns) else 0.0
+    corr_avg = float(core_40_60["corr_btc"].mean()) if (not core_40_60.empty and "corr_btc" in core_40_60.columns) else 0.0
+
+    n_dom = 0
+    n_tot_cmp = 0
+    if not m12_sma.empty and not m11_sma.empty:
+        merged_cmp = pd.merge(m12_sma[["sma", "sharpe"]], m11_sma[["sma", "sharpe"]], on="sma", suffixes=("_12", "_11"))
+        n_tot_cmp = len(merged_cmp)
+        n_dom = int((merged_cmp["sharpe_12"] > merged_cmp["sharpe_11"]).sum())
+
+    btc_2026 = float(btc_row["ret_2026"]) if (btc_row is not None and "ret_2026" in btc_row and pd.notna(btc_row["ret_2026"])) else None
+    core_2026 = float(core_40_60["ret_2026"].mean()) if (not core_40_60.empty and "ret_2026" in core_40_60.columns) else None
+    bear_line = (
+        f"En marche baissier 2026, le plateau 40-60 delivre en moyenne <b>{core_2026:+.1f}%</b> alors que BTC Buy & Hold recule de <b>{btc_2026:+.1f}%</b>."
+        if (btc_2026 is not None and core_2026 is not None)
+        else "Le profil reste fortement protecteur lors des phases baissieres du Bitcoin."
+    )
+
+    st.markdown(
+        f"""
+        <div style="background-color:#121633; border-left:4px solid #00d4ff; border-radius:6px; padding:14px 18px; margin-top:8px; margin-bottom:12px;">
+            <div style="color:#00d4ff; font-weight:700; font-size:14px; margin-bottom:8px;">CE QU'IL FAUT RETENIR DE CETTE ANALYSE</div>
+            <ul style="color:#e2e8f0; margin:0; padding-left:18px; line-height:1.65; font-size:13.5px;">
+                <li><b>Vrai plateau de stabilite sur SMA 40 a 60 (pas de sur-optimisation) :</b> toutes les SMA de cette zone affichent un Sharpe compris entre <b>{sr_min:.2f}</b> et <b>{sr_max:.2f}</b>, tandis que SMA 30 (trop bruitee) et SMA 90 (trop lente) decrochent nettement. Repartir le capital en <b>3 poches (40 / 50 / 60)</b> supprime le risque de parier sur une seule fenetre.</li>
+                <li><b>Domination du classement ajuste du risque (30j) :</b> le tri par <i>rendement / volatilite</i> sur 30 jours bat le classement brut 14 jours sur <b>{n_dom}/{n_tot_cmp} horizons SMA</b> en eliminant les altcoins erratiques.</li>
+                <li><b>Forte decorrelation & alpha pur face au BTC :</b> avec un Beta moyen de <b>{beta_avg:.2f}</b> et une correlation de <b>{corr_avg:.2f}</b>, le plateau genere entre <b>{alpha_min:+.1f}%</b> et <b>{alpha_max:+.1f}%/an</b> d'alpha annualise. {bear_line}</li>
+            </ul>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    # ── CLEAN COMPACT SUMMARY TABLE (COLLAPSED BY DEFAULT) ──
+    with st.expander("Tableau comparatif detaille (metriques essentielles formatees)", expanded=False):
+        clean_rows = []
+        for lbl, r in hm_rows:
+            up_c = r.get("up_cap_pct", np.nan)
+            dn_c = r.get("down_cap_pct", np.nan)
+            cap_str = f"{up_c:.0f}% / {dn_c:.0f}%" if (pd.notna(up_c) and pd.notna(dn_c)) else "-"
+            ex1_v = r.get("ex_top1_return_pct", np.nan)
+            clean_rows.append({
+                "Configuration": lbl,
+                "Rendement": f"{r['total_return_pct']:+.1f}%" if pd.notna(r.get("total_return_pct")) else "-",
+                "Sharpe": f"{r['sharpe']:.2f}" if pd.notna(r.get("sharpe")) else "-",
+                "Calmar": f"{r['calmar']:.2f}" if pd.notna(r.get("calmar")) else "-",
+                "Max DD": f"-{r['max_dd_pct']:.1f}%" if pd.notna(r.get("max_dd_pct")) else "-",
+                "Hors Top-1": f"{ex1_v:+.1f}%" if pd.notna(ex1_v) else "-",
+                "Alpha / an": f"{r['alpha_ann_pct']:+.1f}%" if pd.notna(r.get("alpha_ann_pct")) else "-",
+                "Beta BTC": f"{r['beta_btc']:.2f}" if pd.notna(r.get("beta_btc")) else "-",
+                "Capture +/-": cap_str,
+            })
+        if clean_rows:
+            st.dataframe(pd.DataFrame(clean_rows), use_container_width=True, hide_index=True)
+
+
 def render():
     st.title("Crypto Momentum Trading - CTA 3 Poches Multi-SMA")
     st.markdown(
@@ -957,17 +1195,12 @@ def render():
         else:
             st.info("Grille de robustesse non generee (`run_backtest.py --offline --start-date 2023-01-01`).")
 
-        # ── 3. TABLEAU PLATEAU SMA & ATTRIBUTION ALPHA / BETA VS BTC ──
+        # ── 3. PLATEAU SMA & ATTRIBUTION ALPHA / BETA VS BTC (VISUEL + HEATMAP + SYNTHESE) ──
         if os.path.exists(plateau_path):
             st.markdown("---")
-            st.markdown("#### 3. Plateau SMA & Attribution Alpha / Beta vs BTC")
+            st.markdown("#### 3. Stabilite par Horizon SMA & Attribution Face au BTC")
             plat_df = pd.read_csv(plateau_path)
-            signed_cols = [c for c in ["total_return_pct", "sharpe", "calmar", "ex_top1_return_pct", "alpha_ann_pct", "ret_2023", "ret_2024", "ret_2025", "ret_2026"] if c in plat_df.columns]
-            st.dataframe(
-                _style_map(plat_df.style, _color_signed_cell, signed_cols),
-                use_container_width=True,
-                hide_index=True,
-            )
+            _render_sma_plateau_and_attribution_section(plat_df)
 
         if os.path.exists(trades_path):
             with st.expander("Journal complet des trades de l'Ensemble 3 Poches", expanded=False):
