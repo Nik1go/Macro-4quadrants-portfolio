@@ -45,13 +45,120 @@ def _sign_request(params, secret):
     return signature
 
 
-def _get_execution_logs_dir():
+def _get_execution_logs_dir(crypto_dir=None):
     """Resolve execution logs directory."""
-    current_dir = os.path.dirname(os.path.abspath(__file__))
-    project_root = os.path.dirname(os.path.dirname(os.path.dirname(current_dir)))
-    logs_dir = os.path.join(project_root, "data", "crypto", "execution_logs")
+    if crypto_dir is None:
+        current_dir = os.path.dirname(os.path.abspath(__file__))
+        project_root = os.path.dirname(os.path.dirname(os.path.dirname(current_dir)))
+        crypto_dir = os.path.join(project_root, "data", "crypto")
+    logs_dir = os.path.join(crypto_dir, "execution_logs")
     os.makedirs(logs_dir, exist_ok=True)
     return logs_dir
+
+
+def _merge_execution_log(log_path, execution_log):
+    """
+    Persist execution log without wiping orders recorded earlier on the same date
+    (e.g., if a DAG is manually re-triggered after positions were already opened).
+    """
+    existing_orders = []
+    if os.path.exists(log_path):
+        try:
+            with open(log_path, "r", encoding="utf-8") as f:
+                prev = json.load(f)
+            if isinstance(prev, dict) and isinstance(prev.get("orders"), list):
+                existing_orders = prev["orders"]
+        except Exception:
+            existing_orders = []
+
+    new_orders = execution_log.get("orders", [])
+    if existing_orders:
+        seen = {
+            (
+                o.get("signal_type"),
+                o.get("pocket_sma"),
+                o.get("symbol"),
+                o.get("side"),
+                round(float(o.get("quantity", o.get("qty", 0.0)) or 0.0), 6),
+                round(float(o.get("entry_price") or 0.0), 6),
+                round(float(o.get("exit_price") or 0.0), 6),
+                o.get("reason", ""),
+                o.get("stop_bar_utc", ""),
+            )
+            for o in existing_orders
+        }
+        merged = list(existing_orders)
+        for o in new_orders:
+            key = (
+                o.get("signal_type"),
+                o.get("pocket_sma"),
+                o.get("symbol"),
+                o.get("side"),
+                round(float(o.get("quantity", o.get("qty", 0.0)) or 0.0), 6),
+                round(float(o.get("entry_price") or 0.0), 6),
+                round(float(o.get("exit_price") or 0.0), 6),
+                o.get("reason", ""),
+                o.get("stop_bar_utc", ""),
+            )
+            if key not in seen:
+                merged.append(o)
+                seen.add(key)
+        execution_log["orders"] = merged
+
+    with open(log_path, "w", encoding="utf-8") as f:
+        json.dump(execution_log, f, indent=2, default=str)
+    return execution_log
+
+
+def append_intraday_stop_orders(triggered_events, crypto_dir=None, dry_run=True):
+    """
+    Record intraday 1H catastrophe/trailing stop exits directly into execution_logs/{date}.json
+    so the order ledger remains 100% consistent with state.json.
+    """
+    if not triggered_events:
+        return []
+
+    logs_dir = _get_execution_logs_dir(crypto_dir=crypto_dir)
+    by_date = {}
+    for ev in triggered_events:
+        bar_utc = str(ev.get("stop_bar_utc") or ev.get("timestamp_utc") or datetime.utcnow().strftime("%Y-%m-%d"))
+        date_str = bar_utc[:10]
+        pos_side = str(ev.get("side", "short")).lower()
+        side_action = "SELL" if pos_side == "long" else "BUY"
+        qty = float(ev.get("qty", 0.0) or 0.0)
+        order = {
+            "symbol": ev.get("symbol", ""),
+            "side": side_action,
+            "quantity": round(qty, 6),
+            "qty": round(qty, 6),
+            "type": "STOP_MARKET_1H",
+            "timestamp": ev.get("timestamp_utc") or datetime.utcnow().isoformat(),
+            "stop_bar_utc": str(ev.get("stop_bar_utc", "")),
+            "dry_run": dry_run,
+            "status": "DRY_RUN" if dry_run else "FILLED",
+            "signal_type": "stop_1h",
+            "position_side": pos_side,
+            "pocket_sma": ev.get("pocket_sma"),
+            "venue": ev.get("venue", "spot" if pos_side == "long" else "perp"),
+            "reason": ev.get("reason", "atr_catastrophe_stop_1h"),
+            "entry_price": ev.get("entry_price"),
+            "exit_price": ev.get("exit_price"),
+            "trade_pnl": ev.get("trade_pnl"),
+            "atr_14d": ev.get("atr_14d"),
+        }
+        by_date.setdefault(date_str, []).append(order)
+
+    saved = []
+    for date_str, orders in by_date.items():
+        log_path = os.path.join(logs_dir, f"{date_str}.json")
+        payload = {
+            "date": date_str,
+            "timestamp": datetime.utcnow().isoformat(),
+            "dry_run": dry_run,
+            "orders": orders,
+        }
+        saved.append(_merge_execution_log(log_path, payload))
+    return saved
 
 
 def place_order(symbol, side, quantity, order_type="MARKET", dry_run=True):
@@ -117,16 +224,11 @@ def place_order(symbol, side, quantity, order_type="MARKET", dry_run=True):
     return order_info
 
 
-def execute_signals(signal_report, dry_run=True):
+def execute_signals(signal_report, dry_run=True, crypto_dir=None):
     """
     Execute all signals from a signal report.
-    
-    Args:
-        signal_report: dict from generate_signals.generate_daily_signals()
-        dry_run: If True, only log orders without sending to Binance
-        
-    Returns:
-        execution_log: dict with all order results
+    Preserves pocket_sma & venue metadata and merges safely into execution_logs/{date}.json
+    so re-running the DAG on the same day NEVER erases previously executed orders.
     """
     execution_log = {
         "date": signal_report["date"],
@@ -144,8 +246,9 @@ def execute_signals(signal_report, dry_run=True):
         order = place_order(symbol, side_action, qty, dry_run=dry_run)
         order["signal_type"] = "exit"
         order["position_side"] = ex.get("side", "")
+        order["pocket_sma"] = ex.get("pocket_sma")
+        order["venue"] = ex.get("venue", "spot" if ex.get("side") == "long" else "perp")
         order["reason"] = ex.get("reason", "unknown")
-        # Copy signal-level price data into the execution log for dashboard display
         order["qty"] = qty
         order["entry_price"] = ex.get("entry_price")
         order["exit_price"] = ex.get("exit_price")
@@ -162,20 +265,22 @@ def execute_signals(signal_report, dry_run=True):
         order = place_order(symbol, side_action, qty, dry_run=dry_run)
         order["signal_type"] = "entry"
         order["position_side"] = entry["side"]
-        # Copy signal-level price data into the execution log for dashboard display
+        order["pocket_sma"] = entry.get("pocket_sma")
+        order["venue"] = entry.get("venue", "spot" if entry.get("side") == "long" else "perp")
+        order["is_spread"] = bool(entry.get("is_spread", False))
         order["qty"] = qty
         order["entry_price"] = entry.get("entry_price")
         order["size_cash"] = entry.get("size_cash")
         execution_log["orders"].append(order)
 
-    # Save execution log
-    logs_dir = _get_execution_logs_dir()
+    # Merge-save execution log (never wipe previous orders from the same date)
+    logs_dir = _get_execution_logs_dir(crypto_dir=crypto_dir)
     log_path = os.path.join(logs_dir, f"{signal_report['date']}.json")
-    with open(log_path, "w") as f:
-        json.dump(execution_log, f, indent=2, default=str)
+    merged_log = _merge_execution_log(log_path, execution_log)
 
-    n_orders = len(execution_log["orders"])
+    n_new = len(signal_report.get("exits", [])) + len(signal_report.get("entries", []))
+    n_total = len(merged_log.get("orders", []))
     mode = "DRY RUN" if dry_run else "LIVE"
-    print(f"  📝 Execution log saved: {n_orders} orders ({mode})")
+    print(f"  Execution log saved: {n_new} new / {n_total} total orders on {signal_report['date']} ({mode})")
 
-    return execution_log
+    return merged_log

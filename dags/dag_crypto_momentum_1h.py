@@ -65,16 +65,31 @@ def task_fetch_1h_data(**kwargs):
 
 
 def task_check_1h_live_stops(**kwargs):
-    """Task 2: Monitor exact 1H ATR catastrophe stops on any open positions in data/crypto/state.json."""
+    """
+    Task 2: Monitor exact 1H ATR catastrophe stops on any open positions in data/crypto/state.json,
+    then record an hourly Mark-to-Market position check & NAV snapshot (`nav_history_intraday.csv`).
+    """
     from signals.generate_signals import evaluate_1h_intraday_stops
+    from monitoring.portfolio_tracker import update_intraday_monitoring
 
     print("=" * 60)
-    print("TASK 2 (1H): Checking intraday 1H ATR catastrophe stops (default 4.0x) on open positions...")
+    print("TASK 2 (1H): Checking intraday 1H ATR catastrophe stops (default 4.0x) & updating hourly NAV...")
     print("=" * 60)
 
     res = evaluate_1h_intraday_stops(atr_period=14, atr_mult=4.0)
-    print(f"1H Live Stop Check: checked={res.get('checked', 0)} positions, triggered={len(res.get('triggered', []))}")
-    return len(res.get("triggered", []))
+    triggered = res.get("triggered", [])
+    print(f"1H Live Stop Check: checked={res.get('checked', 0)} positions, triggered={len(triggered)}")
+
+    summary = update_intraday_monitoring(
+        source="dag_1h",
+        triggered_stops=triggered,
+    )
+    print(
+        f"1H Live MtM Snapshot: NAV=${summary.get('nav', 0.0):,.2f} | "
+        f"uPnL=${summary.get('unrealized_pnl', 0.0):+,.2f} | "
+        f"Open={summary.get('n_positions', 0)}"
+    )
+    return len(triggered)
 
 
 def task_fetch_futures_funding_sentiment(**kwargs):

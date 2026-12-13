@@ -1237,6 +1237,117 @@ def run_2022_autopsy(
     return {"by_year_side": by_year_side, "by_exit": by_exit, "worst_2022": worst_2022}
 
 
+def run_long_sleeve_ablation_study(
+    panel: es.MarketPanel,
+    start_date: str = "2023-01-01",
+    end_date: Optional[str] = None,
+    archived_only: bool = False,
+    smas: Tuple[int, ...] = (40, 50, 60),
+    init_cash: float = 10000.0,
+) -> Dict[str, pd.DataFrame]:
+    """
+    Rigorous ceteris-paribus ablation of Long-side Altcoin Momentum filters on the 3-Pocket
+    Multi-SMA Ensemble (40/50/60) with mandatory primary BTC BULL regime (`BTC > SMA` & `SMA_fast > SMA`, 2d):
+    - Tests every filter ISOLATED first (Fresh breakout <= 15d, No-FOMO ALT/BTC ext <= +20%,
+      Fast ALT/BTC < SMA20 exit, Kaufman ER >= 0.25, Anti-Euphoria Breadth <= 75%)
+    - Compares clean 2-rule / 3-rule combos and Hybrid Core BTC + Satellite Alts sleeves
+    - Reports both Long-Only sleeve performance AND Full Long+Short portfolio impact (keeping
+      the validated Short Top-6 Perp sleeve untouched), with Ex-Top1, Sharpe, Calmar, MaxDD,
+      BTC Alpha/Beta, and yearly calendar returns.
+    """
+    has_1h = panel.hourly_data_dir is not None and os.path.isdir(panel.hourly_data_dir)
+    has_funding = panel.funding_daily is not None and not panel.funding_daily.empty
+    btc_close = panel.usdt_close["BTCUSDT"]
+
+    base_long = es.StrategyConfig(
+        start_date=start_date,
+        end_date=end_date,
+        top_n=20,
+        archived_only=archived_only,
+        allow_long=True,
+        allow_short=False,
+        basket_size=6,
+        long_basket_size=3,
+        long_btc_only=False,
+        entry_mode="regime_3state",
+        exit_mode="catastrophe_plus_regime",
+        alt_rank_window=30,
+        alt_rank_mode="risk_adj",
+        use_skew_filter=False,
+        use_vol_filter=False,
+        use_btc_move_filter=False,
+        use_btc_trend_filter=True,
+        use_alt_btc_filter=True,
+        use_confirm_days=True,
+        use_alt_ranking=True,
+        use_atr_stop=True,
+        use_hourly_stops=has_1h,
+        catastrophe_atr_mult=4.0,
+        use_basket_stop=False,
+        use_vol_targeting=True,
+        target_ann_vol=0.50,
+        use_funding_pnl=has_funding,
+        spot_long_zero_funding=True,
+        use_funding_filter=has_funding,
+        min_short_funding_3d_ann=-0.20,
+    )
+
+    def _eval_ensemble(label: str, cfg: es.StrategyConfig) -> dict:
+        ens = es.run_multi_sma_ensemble_study(panel, cfg, smas=smas, init_cash=init_cash)
+        ps = ens["portfolio_stats"]
+        eq_df = ens["equity_df"]
+        tot = float(ps.get("tot_ret_pct", 0.0))
+        dd = float(ps.get("max_dd_pct", 0.0))
+        row = {
+            "variant": label,
+            "total_return_pct": tot,
+            "ex_top1_return_pct": float(ps.get("ex_top1_tot_ret_pct", 0.0)),
+            "sharpe": float(ps.get("sharpe", 0.0)),
+            "calmar": round(tot / dd, 2) if dd > 1e-6 else 0.0,
+            "max_dd_pct": dd,
+            "n_trades": int(ps.get("n_trades", 0)),
+            "win_rate_pct": float(ps.get("win_rate_pct", 0.0)),
+        }
+        row.update(compute_btc_benchmark_attribution(eq_df, btc_close, init_cash=init_cash))
+        row.update(_yearly_returns_from_equity(eq_df, init_cash=init_cash))
+        return row
+
+    long_variants: List[Tuple[str, es.StrategyConfig]] = [
+        ("L0_SpotBTC_Only (prod)", replace(base_long, long_btc_only=True)),
+        ("L1_Alts3_Raw (no filter)", base_long),
+        ("L2_Alts3_Fresh15_only", replace(base_long, long_max_breakout_age=15)),
+        ("L3_Alts3_NoFOMO20_only", replace(base_long, long_max_alt_btc_ext=0.20)),
+        ("L4_Alts3_FastExitSMA20_only", replace(base_long, long_fast_exit_sma=20)),
+        ("L5_Alts3_KER25_only", replace(base_long, long_min_ker_30d=0.25)),
+        ("L6_Alts3_Breadth75_only", replace(base_long, long_max_breadth=0.75)),
+        ("L7_Alts3_Simple2_Fresh15_FastSMA20", replace(base_long, long_max_breakout_age=15, long_fast_exit_sma=20)),
+        ("L8_Alts3_Clean3_Fresh15_NoFOMO20_FastSMA20", replace(base_long, long_max_breakout_age=15, long_max_alt_btc_ext=0.20, long_fast_exit_sma=20)),
+        ("L9_Alts3_Full4_Fresh_NoFOMO_KER_Br75", replace(base_long, long_max_breakout_age=15, long_max_alt_btc_ext=0.20, long_min_ker_30d=0.25, long_max_breadth=0.75)),
+        ("L10_Hybrid_50BTC_50Alts3_Fresh_FastSMA20", replace(base_long, long_btc_core_weight=0.50, long_max_breakout_age=15, long_fast_exit_sma=20)),
+        ("L11_Hybrid_60BTC_40Alts2_Fresh_NoFOMO_FastSMA20", replace(base_long, long_basket_size=2, long_btc_core_weight=0.60, long_max_breakout_age=15, long_max_alt_btc_ext=0.20, long_fast_exit_sma=20)),
+        ("L12_Hybrid_60BTC_40Alts2_Full4", replace(base_long, long_basket_size=2, long_btc_core_weight=0.60, long_max_breakout_age=15, long_max_alt_btc_ext=0.20, long_min_ker_30d=0.25, long_max_breadth=0.75)),
+    ]
+
+    long_only_rows = [_eval_ensemble(lbl, cfg) for lbl, cfg in long_variants]
+
+    # Full Long + Short comparison (keeping validated Short Top-6 Perp sleeve intact)
+    ls_variants: List[Tuple[str, es.StrategyConfig]] = [
+        ("LS0_Prod_SpotBTC_Short6", replace(base_long, allow_short=True, long_btc_only=True)),
+        ("LS1_Alts3_Simple2_Fresh15_FastSMA20_Short6", replace(base_long, allow_short=True, long_max_breakout_age=15, long_fast_exit_sma=20)),
+        ("LS2_Alts3_Clean3_Fresh_NoFOMO_FastSMA20_Short6", replace(base_long, allow_short=True, long_max_breakout_age=15, long_max_alt_btc_ext=0.20, long_fast_exit_sma=20)),
+        ("LS3_Hybrid_50BTC_50Alts3_Fresh_FastSMA20_Short6", replace(base_long, allow_short=True, long_btc_core_weight=0.50, long_max_breakout_age=15, long_fast_exit_sma=20)),
+        ("LS4_Hybrid_60BTC_40Alts2_Fresh_NoFOMO_FastSMA20_Short6", replace(base_long, allow_short=True, long_basket_size=2, long_btc_core_weight=0.60, long_max_breakout_age=15, long_max_alt_btc_ext=0.20, long_fast_exit_sma=20)),
+        ("LS5_Hybrid_60BTC_40Alts2_Full4_Short6", replace(base_long, allow_short=True, long_basket_size=2, long_btc_core_weight=0.60, long_max_breakout_age=15, long_max_alt_btc_ext=0.20, long_min_ker_30d=0.25, long_max_breadth=0.75)),
+    ]
+
+    full_ls_rows = [_eval_ensemble(lbl, cfg) for lbl, cfg in ls_variants]
+
+    return {
+        "long_only_df": pd.DataFrame(long_only_rows),
+        "full_ls_df": pd.DataFrame(full_ls_rows),
+    }
+
+
 def _candidate_grid() -> List[Dict[str, object]]:
     """
     Compact, economically grounded Multi-Horizon CTA Walk-Forward grid (12 configs).
@@ -1587,6 +1698,7 @@ def run_full_walkforward_suite(
     sma_plateau_only: bool = False,
     range_study_only: bool = False,
     topn_autopsy_only: bool = False,
+    long_study_only: bool = False,
 ) -> Dict[str, object]:
     """Run studies (Horizons, Tool Selection, Futures Ablation, Multi-Horizon CTA, SMA Plateau, Range Spread, Top-N/Autopsy, Walk-Forward)."""
     if data_dir is not None and os.path.exists(os.path.join(data_dir, "prices_usdt_daily.csv")):
@@ -1624,7 +1736,9 @@ def run_full_walkforward_suite(
     plateau_df = pd.DataFrame()
     range_df = pd.DataFrame()
     topn_df = pd.DataFrame()
-    focused_mode = cta_only or sma_plateau_only or range_study_only or topn_autopsy_only
+    long_only_df = pd.DataFrame()
+    long_full_ls_df = pd.DataFrame()
+    focused_mode = cta_only or sma_plateau_only or range_study_only or topn_autopsy_only or long_study_only
 
     if not focused_mode:
         base_cfg = es.StrategyConfig(
@@ -1693,6 +1807,18 @@ def run_full_walkforward_suite(
             print("\n--- TOP 12 PIRES TRADES DE 2022 ---")
             print(aut["worst_2022"].to_string(index=False))
 
+    if long_study_only:
+        print("\n[LONG STUDY] Running Long Altcoin Sleeve Ablation (3-Pocket Ensemble 40/50/60, BTC=BULL mandatory)...")
+        ls_out = run_long_sleeve_ablation_study(
+            panel, start_date=start_date, end_date=end_date, archived_only=archived_only
+        )
+        long_only_df = ls_out["long_only_df"]
+        long_full_ls_df = ls_out["full_ls_df"]
+        print("\n--- TABLE A: POCHE LONG SEULE (BULL UNIQUEMENT, 3-POCHES SMA 40/50/60) ---")
+        print(long_only_df.to_string(index=False))
+        print("\n--- TABLE B: STRATEGIE COMPLETE LONG + SHORT (3-POCHES SMA 40/50/60, SHORT TOP-6 INTACT) ---")
+        print(long_full_ls_df.to_string(index=False))
+
     if skip_walkforward or focused_mode:
         wf_res: Dict[str, object] = {"skipped": True, "oos_stats": {}, "oos_benchmark_stats": {}, "dsr": {}}
         print("\n[7/7] Walk-Forward skipped.")
@@ -1725,6 +1851,10 @@ def run_full_walkforward_suite(
         range_df.to_csv(os.path.join(output_dir, "range_spread_ensemble_study.csv"), index=False)
     if not topn_df.empty:
         topn_df.to_csv(os.path.join(output_dir, "topn_universe_study.csv"), index=False)
+    if not long_only_df.empty:
+        long_only_df.to_csv(os.path.join(output_dir, "long_sleeve_ablation_only.csv"), index=False)
+    if not long_full_ls_df.empty:
+        long_full_ls_df.to_csv(os.path.join(output_dir, "long_sleeve_ablation_full_ls.csv"), index=False)
     if isinstance(wf_res.get("folds_df"), pd.DataFrame) and not wf_res["folds_df"].empty:
         wf_res["folds_df"].to_csv(os.path.join(output_dir, "walkforward_folds.csv"), index=False)
     if isinstance(wf_res.get("oos_equity_df"), pd.DataFrame) and not wf_res["oos_equity_df"].empty:
@@ -1773,6 +1903,7 @@ def main():
     parser.add_argument("--sma-plateau", action="store_true", help="Run ONLY the SMA Stability Plateau (30..90) + BTC Alpha/Beta Attribution (fast ~45s)")
     parser.add_argument("--range-study", action="store_true", help="Run ONLY the Ensemble 40/50/60 & Market-Neutral Range Spread study R1..R12 (fast ~45s)")
     parser.add_argument("--topn-autopsy", action="store_true", help="Run Top-N universe study (20/30/40/50) + 2022 forensic autopsy (fast ~45s)")
+    parser.add_argument("--long-study", action="store_true", help="Run isolated Long Altcoin sleeve ablation (Fresh, No-FOMO, Fast SMA20 Exit, KER, Breadth, Hybrid BTC+Alts)")
     parser.add_argument("--output-dir", default=None)
     args = parser.parse_args()
 
@@ -1789,6 +1920,7 @@ def main():
         sma_plateau_only=args.sma_plateau,
         range_study_only=args.range_study,
         topn_autopsy_only=args.topn_autopsy,
+        long_study_only=args.long_study,
     )
 
 

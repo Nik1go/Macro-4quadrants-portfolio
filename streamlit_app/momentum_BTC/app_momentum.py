@@ -183,8 +183,7 @@ def _get_dir_stamp(crypto_data_dir: str) -> float:
 
 
 def _dark_plotly_layout(fig, title: str = "", height: int = 380):
-    fig.update_layout(
-        title=dict(text=title, font=dict(color="white", size=14)) if title else None,
+    layout_kwargs = dict(
         plot_bgcolor=BG_DARK,
         paper_bgcolor=BG_DARK,
         font=dict(color="white"),
@@ -192,6 +191,11 @@ def _dark_plotly_layout(fig, title: str = "", height: int = 380):
         margin=dict(l=35, r=25, t=48 if title else 25, b=40),
         legend=dict(bgcolor="rgba(10,14,39,0.85)", bordercolor="#3d4263", font=dict(color="white")),
     )
+    if title:
+        layout_kwargs["title"] = dict(text=title, font=dict(color="white", size=14))
+    else:
+        layout_kwargs["title"] = dict(text="")
+    fig.update_layout(**layout_kwargs)
     fig.update_xaxes(gridcolor="#1e2448", zerolinecolor="#3d4263")
     fig.update_yaxes(gridcolor="#1e2448", zerolinecolor="#3d4263")
     return fig
@@ -909,135 +913,306 @@ def render():
             except Exception as e:
                 st.error(f"Erreur de chargement du monitoring live : {e}")
 
-            # ── LIVE PAPER PORTFOLIO STATE ──
+            # ── LIVE PAPER PORTFOLIO STATE (MARK-TO-MARKET + HOURLY CHECKS + RECONCILIATION) ──
             st.markdown("---")
-            st.markdown("#### Etat du Portefeuille Live Paper (state.json)")
+            st.markdown("#### Etat du Portefeuille Live Paper (Mark-to-Market)")
+            from monitoring.portfolio_tracker import (
+                enrich_positions_mark_to_market,
+                get_intraday_nav_history,
+                get_unified_order_history,
+            )
+
             if os.path.exists(state_path):
                 with open(state_path, "r", encoding="utf-8") as f:
                     state = json.load(f)
 
                 initial_cash = float(state.get("initial_cash", 10000.0))
-                realized_pnl = float(state.get("realized_pnl", 0.0))
-                current_cash = float(state.get("cash", 0.0))
-                positions = state.get("positions", [])
-                n_pos = len(positions)
+                enriched_pos, mtm_sum = enrich_positions_mark_to_market(state, crypto_dir=crypto_data_dir)
+                realized_pnl = float(mtm_sum["realized_pnl"])
+                unrealized_pnl = float(mtm_sum["unrealized_pnl"])
+                current_cash = float(mtm_sum["cash"])
+                positions_mtm = float(mtm_sum["positions_mtm"])
+                invested_notional = float(mtm_sum["invested_notional"])
+                nav_total = float(mtm_sum["nav"])
+                n_pos = int(mtm_sum["n_positions"])
                 pockets_state = state.get("pockets", {})
 
-                nav_total = current_cash
-                for p in positions:
-                    nav_total += float(p.get("entry_price", 0.0)) * float(p.get("qty", 0.0))
-                if os.path.exists(nav_path):
-                    try:
-                        nav_tmp = pd.read_csv(nav_path)
-                        valid_nav = nav_tmp[nav_tmp["nav"] > 100]
-                        if not valid_nav.empty:
-                            nav_total = float(valid_nav.iloc[-1]["nav"])
-                    except Exception:
-                        pass
+                last_chk = state.get("last_check_utc") or state.get("last_1h_check_utc") or mtm_sum.get("freshest_price_utc") or "N/A"
+                last_src = state.get("last_check_source", "live_calc")
+                freshest_px = mtm_sum.get("freshest_price_utc") or "N/A"
+                st.caption(
+                    f"Dernier check DAG : {last_chk} ({last_src}) | Derniere bougie de valorisation : {freshest_px} | "
+                    f"Exposition brute : ${invested_notional:,.2f} ({(invested_notional / max(1.0, nav_total)) * 100:.1f}% NAV)"
+                )
 
-                col_a, col_b, col_c, col_d = st.columns(4)
-                col_a.metric("Cash Disponible", f"${current_cash:,.2f}")
-                col_b.metric("Positions Ouvertes", f"{n_pos}")
-                pnl_pct = (realized_pnl / initial_cash) if initial_cash > 0 else 0.0
-                col_c.metric("P/L Realise", f"${realized_pnl:+,.2f}", delta=f"{pnl_pct:+.2%}")
+                col_a, col_b, col_c, col_d, col_e = st.columns(5)
                 total_pct = ((nav_total - initial_cash) / initial_cash) if initial_cash > 0 else 0.0
-                col_d.metric("NAV Totale", f"${nav_total:,.2f}", delta=f"{total_pct:+.2%}")
+                col_a.metric("NAV Totale (MtM)", f"${nav_total:,.2f}", delta=f"{total_pct:+.2%}")
+                cash_pct = (current_cash / max(1.0, nav_total)) * 100.0
+                col_b.metric("Cash Disponible", f"${current_cash:,.2f}", delta=f"{cash_pct:.1f}% NAV", delta_color="off")
+                col_c.metric("Positions Ouvertes", f"{n_pos} / 18", delta=f"MtM ${positions_mtm:,.2f}", delta_color="off")
+                upnl_pct = (unrealized_pnl / invested_notional) if invested_notional > 1e-9 else 0.0
+                col_d.metric("P/L Latent (Ouvert)", f"${unrealized_pnl:+,.2f}", delta=f"{upnl_pct:+.2%} s/ notionnel")
+                rpnl_pct = (realized_pnl / initial_cash) if initial_cash > 0 else 0.0
+                col_e.metric("P/L Realise (Clos)", f"${realized_pnl:+,.2f}", delta=f"{rpnl_pct:+.2%}")
 
+                # 1) Synthese Mark-to-Market par Poche (SMA 40 / 50 / 60)
                 if isinstance(pockets_state, dict) and pockets_state:
                     pk_rows = []
                     for pk_k in sorted(pockets_state.keys()):
                         pv = pockets_state[pk_k]
-                        pk_pos = [p for p in positions if str(p.get("pocket_sma")) == str(pk_k)]
-                        invested = sum(float(p.get("entry_price", 0.0)) * float(p.get("qty", 0.0)) for p in pk_pos)
+                        pk_enr = [p for p in enriched_pos if str(p.get("pocket_sma")) == str(pk_k)]
+                        pk_cash = float(pv.get("cash", 0.0))
+                        pk_notional = sum(p["notional"] for p in pk_enr)
+                        pk_mtm = sum(p["mtm_value"] for p in pk_enr)
+                        pk_upnl = sum(p["unrealized_pnl"] for p in pk_enr)
+                        pk_upnl_pct = (pk_upnl / pk_notional) * 100.0 if pk_notional > 1e-9 else 0.0
                         pk_rows.append({
                             "Poche": f"SMA {pk_k}",
                             "Regime": pv.get("regime", "NEUTRAL"),
-                            "Cash ($)": round(float(pv.get("cash", 0.0)), 2),
-                            "Investi ($)": round(invested, 2),
-                            "Positions": len(pk_pos),
+                            "Cash ($)": round(pk_cash, 2),
+                            "Notional Entree ($)": round(pk_notional, 2),
+                            "Valeur MtM ($)": round(pk_mtm, 2),
+                            "P/L Latent ($)": round(pk_upnl, 2),
+                            "P/L Latent (%)": round(pk_upnl_pct, 2),
+                            "Equite Poche ($)": round(pk_cash + pk_mtm, 2),
+                            "Positions": f"{len(pk_enr)} / 6",
                         })
-                    st.dataframe(pd.DataFrame(pk_rows), use_container_width=True, hide_index=True)
+                    pk_df = pd.DataFrame(pk_rows)
+                    st.markdown("##### Synthese par Poche (SMA 40 / 50 / 60)")
+                    st.dataframe(
+                        _style_map(pk_df.style, _color_signed_cell, ["P/L Latent ($)", "P/L Latent (%)"]).format({
+                            "Cash ($)": "${:,.2f}",
+                            "Notional Entree ($)": "${:,.2f}",
+                            "Valeur MtM ($)": "${:,.2f}",
+                            "P/L Latent ($)": "${:+,.2f}",
+                            "P/L Latent (%)": "{:+.2f}%",
+                            "Equite Poche ($)": "${:,.2f}",
+                        }),
+                        use_container_width=True,
+                        hide_index=True,
+                    )
 
-                if positions:
-                    pos_df = pd.DataFrame([
-                        {
-                            "Poche": f"SMA {p.get('pocket_sma')}" if p.get("pocket_sma") else "Legacy",
-                            "Venue": str(p.get("venue", "spot" if p.get("side") == "long" else "perp")).upper(),
-                            "Symbol": p.get("symbol", ""),
-                            "Side": str(p.get("side", "")).upper(),
-                            "Entry $": f"${p.get('entry_price', 0):,.4f}",
-                            "Qty": f"{p.get('qty', 0):,.4f}",
-                            "Notional $": f"${p.get('entry_price', 0) * p.get('qty', 0):,.2f}",
-                            "Stop 1H": f"{p.get('atr_mult', 4.0):.1f}x ATR",
-                            "Entry Date": p.get("entry_date", ""),
-                        }
-                        for p in positions
-                    ])
-                    st.dataframe(pos_df, use_container_width=True, hide_index=True)
+                # 2) Suivi Detaille des Positions Ouvertes + Vue Agregee par Crypto
+                if enriched_pos:
+                    view_mode = st.radio(
+                        "Vue des positions ouvertes",
+                        options=[
+                            f"Detail par Poche ({len(enriched_pos)} positions)",
+                            "Agregee par Crypto (exposition nette)",
+                        ],
+                        horizontal=True,
+                        key="live_pos_view_mode",
+                    )
+
+                    if view_mode.startswith("Detail"):
+                        pos_rows = []
+                        for p in enriched_pos:
+                            pos_rows.append({
+                                "Poche": p["pocket_label"],
+                                "Symbol": p["symbol"],
+                                "Side": p["side"],
+                                "Venue": p["venue"],
+                                "Entry Date": p["entry_date"],
+                                "Jours": int(p["age_days"]) if pd.notna(p["age_days"]) else None,
+                                "Entry $": p["entry_price"],
+                                "Prix Actuel $": p["mark_price"],
+                                "P/L Latent ($)": round(p["unrealized_pnl"], 2),
+                                "P/L Latent (%)": round(p["unrealized_pnl_pct"], 2),
+                                "Notional $": round(p["notional"], 2),
+                                "Extremum $": p["extremum"],
+                                "Stop 1H ($)": p["stop_price"] if pd.notna(p["stop_price"]) else np.nan,
+                                "Dist. Stop (%)": round(p["distance_to_stop_pct"], 2) if pd.notna(p["distance_to_stop_pct"]) else np.nan,
+                                "Check 1H": p["last_1h_check_utc"],
+                            })
+                        pos_df = pd.DataFrame(pos_rows)
+                        st.dataframe(
+                            _style_map(pos_df.style, _color_signed_cell, ["P/L Latent ($)", "P/L Latent (%)"]).format({
+                                "Entry $": "${:,.4f}",
+                                "Prix Actuel $": "${:,.4f}",
+                                "P/L Latent ($)": "${:+,.2f}",
+                                "P/L Latent (%)": "{:+.2f}%",
+                                "Notional $": "${:,.2f}",
+                                "Extremum $": "${:,.4f}",
+                                "Stop 1H ($)": "${:,.4f}",
+                                "Dist. Stop (%)": "{:+.2f}%",
+                            }, na_rep="-"),
+                            use_container_width=True,
+                            hide_index=True,
+                        )
+                    else:
+                        enr_df = pd.DataFrame(enriched_pos)
+                        agg_rows = []
+                        for (sym, side), grp in enr_df.groupby(["symbol", "side"], sort=True):
+                            tot_qty = float(grp["qty"].sum())
+                            tot_not = float(grp["notional"].sum())
+                            w_entry = tot_not / tot_qty if tot_qty > 1e-12 else float(grp["entry_price"].iloc[0])
+                            mark_px = float(grp["mark_price"].iloc[0])
+                            tot_upnl = float(grp["unrealized_pnl"].sum())
+                            upnl_pct = (tot_upnl / tot_not) * 100.0 if tot_not > 1e-9 else 0.0
+                            stops_valid = grp["stop_price"].dropna()
+                            stop_px = float(stops_valid.min()) if (not stops_valid.empty and side == "SHORT") else (float(stops_valid.max()) if not stops_valid.empty else np.nan)
+                            dist_v = grp["distance_to_stop_pct"].dropna()
+                            dist_min = float(dist_v.min()) if not dist_v.empty else np.nan
+                            pockets_str = ", ".join(sorted(grp["pocket_label"].unique()))
+                            agg_rows.append({
+                                "Symbol": sym,
+                                "Side": side,
+                                "Poches Actives": pockets_str,
+                                "Nb Poches": len(grp),
+                                "Qty Totale": tot_qty,
+                                "Prix Moyen Entree $": w_entry,
+                                "Prix Actuel $": mark_px,
+                                "Notional Total $": round(tot_not, 2),
+                                "P/L Latent ($)": round(tot_upnl, 2),
+                                "P/L Latent (%)": round(upnl_pct, 2),
+                                "Stop 1H le + proche ($)": stop_px,
+                                "Dist. Stop (%)": round(dist_min, 2) if pd.notna(dist_min) else np.nan,
+                            })
+                        agg_df = pd.DataFrame(agg_rows).sort_values("Notional Total $", ascending=False)
+                        st.dataframe(
+                            _style_map(agg_df.style, _color_signed_cell, ["P/L Latent ($)", "P/L Latent (%)"]).format({
+                                "Qty Totale": "{:,.4f}",
+                                "Prix Moyen Entree $": "${:,.4f}",
+                                "Prix Actuel $": "${:,.4f}",
+                                "Notional Total $": "${:,.2f}",
+                                "P/L Latent ($)": "${:+,.2f}",
+                                "P/L Latent (%)": "{:+.2f}%",
+                                "Stop 1H le + proche ($)": "${:,.4f}",
+                                "Dist. Stop (%)": "{:+.2f}%",
+                            }, na_rep="-"),
+                            use_container_width=True,
+                            hide_index=True,
+                        )
+                else:
+                    st.info("Aucune position ouverte actuellement (100 % Cash).")
             else:
+                state = {"positions": []}
                 st.info("Portefeuille live paper non initialise.")
 
-            if os.path.exists(nav_path):
-                nav_df = pd.read_csv(nav_path, parse_dates=["date"])
-                if not nav_df.empty:
-                    st.markdown("#### Evolution de la NAV Live Paper")
-                    fig_nav = go.Figure()
+            # ── NAV EVOLUTION (HOURLY PER-DAG CHECKS vs DAILY) ──
+            intraday_nav_df = get_intraday_nav_history(crypto_dir=crypto_data_dir)
+            daily_nav_df = pd.read_csv(nav_path, parse_dates=["date"]) if os.path.exists(nav_path) else pd.DataFrame()
+
+            if not intraday_nav_df.empty or not daily_nav_df.empty:
+                st.markdown("#### Evolution de la NAV Live Paper")
+                gran_opts = []
+                if not intraday_nav_df.empty:
+                    gran_opts.append("Horaire (chaque execution DAG)")
+                if not daily_nav_df.empty:
+                    gran_opts.append("Journalier (cloture 1D)")
+
+                gran = st.radio("Granularite NAV", options=gran_opts, horizontal=True, key="live_nav_gran") if len(gran_opts) > 1 else gran_opts[0]
+
+                fig_nav = go.Figure()
+                if gran.startswith("Horaire") and not intraday_nav_df.empty:
+                    custom_d = intraday_nav_df[["cash", "unrealized_pnl", "n_positions", "source"]].fillna(0).values
                     fig_nav.add_trace(go.Scatter(
-                        x=nav_df["date"], y=nav_df["nav"],
-                        mode="lines+markers", name="NAV ($)",
+                        x=intraday_nav_df["timestamp_utc"],
+                        y=intraday_nav_df["nav"],
+                        mode="lines+markers",
+                        name="NAV Live ($)",
                         line=dict(color=COLOR_ACCENT, width=2),
-                        marker=dict(size=4),
+                        marker=dict(size=5),
+                        customdata=custom_d,
+                        hovertemplate=(
+                            "<b>%{x|%Y-%m-%d %H:%M UTC}</b><br>"
+                            "NAV : <b>$%{y:,.2f}</b><br>"
+                            "Cash : $%{customdata[0]:,.2f}<br>"
+                            "P/L Latent : $%{customdata[1]:+,.2f}<br>"
+                            "Positions : %{customdata[2]}<br>"
+                            "Source : %{customdata[3]}<extra></extra>"
+                        ),
                     ))
-                    _dark_plotly_layout(fig_nav, height=300)
-                    st.plotly_chart(fig_nav, use_container_width=True)
+                    chart_title = f"NAV Live Paper - Suivi par Execution DAG ({len(intraday_nav_df)} checks)"
+                else:
+                    fig_nav.add_trace(go.Scatter(
+                        x=daily_nav_df["date"],
+                        y=daily_nav_df["nav"],
+                        mode="lines+markers",
+                        name="NAV 1D ($)",
+                        line=dict(color=COLOR_ACCENT, width=2),
+                        marker=dict(size=5),
+                        hovertemplate="<b>%{x|%Y-%m-%d}</b><br>NAV : <b>$%{y:,.2f}</b><extra></extra>",
+                    ))
+                    chart_title = f"NAV Live Paper - Historique Journalier ({len(daily_nav_df)} jours)"
+                _dark_plotly_layout(fig_nav, title=chart_title, height=310)
+                st.plotly_chart(fig_nav, use_container_width=True)
 
-            # Intraday 1H Stops Log + Execution Logs
-            stops_1h_log = os.path.join(crypto_data_dir, "signals", "intraday_1h_stops.jsonl")
-            if os.path.exists(stops_1h_log):
-                stop_recs = []
-                with open(stops_1h_log, "r", encoding="utf-8") as f:
-                    for line in f:
-                        line = line.strip()
-                        if line:
-                            try:
-                                stop_recs.append(json.loads(line))
-                            except Exception:
-                                pass
-                if stop_recs:
-                    with st.expander(f"Journal des stops 1H catastrophe declenches ({len(stop_recs)})", expanded=False):
-                        st.dataframe(pd.DataFrame(stop_recs[-30:]), use_container_width=True, hide_index=True)
+            # ── UNIFIED ORDER HISTORY & RECONCILIATION ──
+            orders_df, recon = get_unified_order_history(crypto_dir=crypto_data_dir, state=state)
+            session_start = None
+            if not daily_nav_df.empty and "date" in daily_nav_df.columns:
+                try:
+                    session_start = pd.to_datetime(daily_nav_df["date"]).min().strftime("%Y-%m-%d")
+                except Exception:
+                    session_start = None
 
-            exec_logs_dir = os.path.join(crypto_data_dir, "execution_logs")
-            if os.path.exists(exec_logs_dir):
-                log_files = sorted(glob.glob(os.path.join(exec_logs_dir, "*.json")))[-30:]
-                all_trades = []
-                for lf in log_files:
-                    try:
-                        with open(lf, "r", encoding="utf-8") as f:
-                            log = json.load(f)
-                        for order in log.get("orders", []):
-                            qty_val = order.get("quantity", order.get("qty", 0))
-                            qty_disp = f"{qty_val:,.4f}" if qty_val and qty_val < 1000 else (f"{qty_val:,.2f}" if qty_val else "-")
-                            exit_px = order.get("exit_price")
-                            entry_px = order.get("entry_price")
-                            trade_pnl = order.get("trade_pnl")
-                            all_trades.append({
-                                "Date": log.get("date", ""),
-                                "Symbol": order.get("symbol", ""),
-                                "Side": order.get("side", ""),
-                                "Qty": qty_disp,
-                                "Type": order.get("signal_type", ""),
-                                "Entry $": f"${entry_px:,.4f}" if entry_px else "-",
-                                "Exit $": f"${exit_px:,.4f}" if exit_px else "-",
-                                "PnL $": f"${trade_pnl:+,.2f}" if trade_pnl is not None else "-",
-                                "Reason": order.get("reason", "-"),
-                                "Status": order.get("status", ""),
-                            })
-                    except Exception:
-                        continue
-                if all_trades:
-                    with st.expander(f"Historique des executions recentes ({len(all_trades)} ordres)", expanded=False):
-                        st.dataframe(pd.DataFrame(all_trades), use_container_width=True, hide_index=True)
+            unlogged = recon.get("unlogged_open_positions", [])
+            has_legacy_orders = bool(session_start and not orders_df.empty and (orders_df["date"] < session_start).any())
+            active_orders_df = orders_df[orders_df["date"] >= session_start] if (session_start and not orders_df.empty) else orders_df
+
+            n_orders = len(active_orders_df)
+            n_entries_log = int((active_orders_df["type"] == "entry").sum()) if not active_orders_df.empty else 0
+            n_exits_log = int(active_orders_df["type"].isin(["exit", "stop_1h"]).sum()) if not active_orders_df.empty else 0
+            since_lbl = f" depuis {session_start}" if session_start else ""
+            exp_label = (
+                f"Journal unifie des ordres{since_lbl} ({n_orders} ordres : {n_entries_log} entrees, {n_exits_log} sorties/stops | "
+                f"{recon.get('n_open_positions', 0)} positions ouvertes)"
+            )
+            with st.expander(exp_label, expanded=bool(unlogged)):
+                if unlogged:
+                    st.warning(
+                        f"Reconciliation : {len(unlogged)} position(s) ouverte(s) dans `state.json` n'ont pas "
+                        "d'entree correspondante dans `execution_logs/` (typiquement a cause d'une re-execution du DAG "
+                        "le meme jour avant le correctif de fusion des logs). Elles sont listees ci-dessous :"
+                    )
+                    st.dataframe(pd.DataFrame(unlogged), use_container_width=True, hide_index=True)
+
+                show_legacy = False
+                if has_legacy_orders:
+                    show_legacy = st.checkbox(
+                        f"Afficher aussi les ordres legacy anterieurs au reset ({session_start})",
+                        value=False,
+                        key="live_show_legacy_orders",
+                    )
+                table_orders_df = orders_df if show_legacy else active_orders_df
+
+                if not table_orders_df.empty:
+                    disp_df = table_orders_df.copy()
+                    disp_df["Qty"] = disp_df["qty"].apply(
+                        lambda q: f"{q:,.4f}" if q and q < 1000 else (f"{q:,.2f}" if q else "-")
+                    )
+                    disp_df["Entry $"] = disp_df["entry_price"].apply(
+                        lambda x: f"${float(x):,.4f}" if pd.notna(x) and float(x) > 0 else "-"
+                    )
+                    disp_df["Exit $"] = disp_df["exit_price"].apply(
+                        lambda x: f"${float(x):,.4f}" if pd.notna(x) and float(x) > 0 else "-"
+                    )
+                    disp_df["PnL $"] = disp_df["trade_pnl"].apply(
+                        lambda x: f"${float(x):+,.2f}" if pd.notna(x) else "-"
+                    )
+                    view_cols = [
+                        "date", "pocket", "venue", "symbol", "side", "type",
+                        "Qty", "Entry $", "Exit $", "PnL $", "reason", "status",
+                    ]
+                    rename_map = {
+                        "date": "Date",
+                        "pocket": "Poche",
+                        "venue": "Venue",
+                        "symbol": "Symbol",
+                        "side": "Side",
+                        "type": "Type",
+                        "reason": "Reason",
+                        "status": "Status",
+                    }
+                    st.dataframe(
+                        disp_df[view_cols].rename(columns=rename_map),
+                        use_container_width=True,
+                        hide_index=True,
+                    )
+                else:
+                    st.info("Aucun ordre enregistre dans `execution_logs/`.")
 
     # ══════════════════════════════════════════════════════════════════════════
     # TAB 3: RECHERCHE & ETUDES (MULTI-SMA ENSEMBLE, PLATEAU HEATMAP, ALPHA/BETA, SVAR 1H)

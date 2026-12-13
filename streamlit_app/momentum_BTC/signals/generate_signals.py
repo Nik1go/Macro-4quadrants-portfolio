@@ -377,12 +377,53 @@ def _compute_latest_daily_atr(csv_path: str, atr_period: int = 14) -> float:
         return np.nan
 
 
+def _refresh_position_telemetry(
+    pos: dict,
+    last_price: float,
+    price_ts_str: str,
+    atr_val: float = np.nan,
+    default_atr_mult: float = 4.0,
+) -> None:
+    """Populate live Mark-to-Market PnL, exact 1H stop price, and distance-to-stop on a position dict."""
+    entry_px = float(pos.get("entry_price", 0.0) or 0.0)
+    qty = float(pos.get("qty", 0.0) or 0.0)
+    side = str(pos.get("side", "short")).lower()
+    eff_mult = float(pos.get("atr_mult", default_atr_mult) or default_atr_mult)
+
+    if pd.notna(last_price) and float(last_price) > 0:
+        lp = float(last_price)
+        pos["last_price"] = round(lp, 8)
+        pos["last_price_utc"] = str(price_ts_str)
+        notional = entry_px * qty
+        if side == "long":
+            upnl = (lp - entry_px) * qty
+        else:
+            upnl = (entry_px - lp) * qty
+        pos["unrealized_pnl"] = round(upnl, 4)
+        pos["unrealized_pnl_pct"] = round((upnl / notional) * 100.0, 2) if notional > 1e-9 else 0.0
+
+        if pd.notna(atr_val) and float(atr_val) > 0:
+            av = float(atr_val)
+            pos["atr_14d"] = round(av, 8)
+            if side == "short":
+                trough = float(pos.get("trough", entry_px) or entry_px)
+                stop_px = trough + eff_mult * av
+                dist_pct = ((stop_px - lp) / lp) * 100.0
+            else:
+                peak = float(pos.get("peak", entry_px) or entry_px)
+                stop_px = max(0.0, peak - eff_mult * av)
+                dist_pct = ((lp - stop_px) / lp) * 100.0
+            pos["stop_price"] = round(stop_px, 8)
+            pos["distance_to_stop_pct"] = round(dist_pct, 2)
+
+
 def evaluate_1h_intraday_stops(
     state: dict = None,
     crypto_dir: str = None,
     hourly_usdt_dir: str = None,
     atr_period: int = 14,
     atr_mult: float = 2.0,
+    dry_run: bool = True,
 ) -> dict:
     """
     Live 1H Intraday ATR Trailing Stop Monitor (called every hour by `dag_crypto_momentum_1h`).
@@ -391,6 +432,10 @@ def evaluate_1h_intraday_stops(
     position in `state.json`. Uses the same conservative Stop-Market order as the backtest:
     checks the stop threshold BEFORE updating `trough`/`peak` on each 1H bar, and fills at
     `max(open, stop_level)` for Shorts (or `min(open, stop_level)` for Longs) to handle gap-ups.
+
+    Also refreshes live Mark-to-Market telemetry (`last_price`, `unrealized_pnl`, `stop_price`,
+    `distance_to_stop_pct`) on every surviving position and logs triggered stops into
+    `execution_logs/` so order history stays synchronized with `state.json`.
     """
     c_dir = crypto_dir if crypto_dir is not None else _get_crypto_dir()
     state_path = os.path.join(c_dir, "state.json")
@@ -403,7 +448,9 @@ def evaluate_1h_intraday_stops(
             state = load_state()
 
     positions = list(state.get("positions", []))
+    now_utc_str = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     if not positions:
+        state["last_1h_check_utc"] = now_utc_str
         return {"checked": 0, "triggered": []}
 
     if hourly_usdt_dir is None:
@@ -427,15 +474,25 @@ def evaluate_1h_intraday_stops(
             continue
 
         atr_val = _compute_latest_daily_atr(daily_csv, atr_period=atr_period)
-        if pd.isna(atr_val) or atr_val <= 0:
-            surviving.append(pos)
-            continue
 
         try:
             df_1h = pd.read_parquet(pq_path)
             df_1h["timestamp"] = pd.to_datetime(df_1h["timestamp"])
             df_1h = df_1h.drop_duplicates(subset=["timestamp"], keep="last").sort_values("timestamp")
         except Exception:
+            surviving.append(pos)
+            continue
+
+        if df_1h.empty:
+            surviving.append(pos)
+            continue
+
+        latest_1h_close = float(df_1h["close"].iloc[-1])
+        latest_1h_ts = df_1h["timestamp"].iloc[-1]
+
+        if pd.isna(atr_val) or atr_val <= 0:
+            _refresh_position_telemetry(pos, latest_1h_close, str(latest_1h_ts), atr_val=np.nan, default_atr_mult=atr_mult)
+            state_changed = True
             surviving.append(pos)
             continue
 
@@ -448,12 +505,16 @@ def evaluate_1h_intraday_stops(
             bars = df_1h[df_1h["timestamp"] >= entry_dt]
 
         if bars.empty:
+            # Still refresh live mark/stop telemetry even if no brand-new 1H candle appeared since last check
+            _refresh_position_telemetry(pos, latest_1h_close, str(latest_1h_ts), atr_val=atr_val, default_atr_mult=atr_mult)
+            state_changed = True
             surviving.append(pos)
             continue
 
         hit_price = None
         hit_ts = None
         last_bar_ts = bars["timestamp"].iloc[-1]
+        last_bar_close = float(bars["close"].iloc[-1])
         eff_mult = float(pos.get("atr_mult", atr_mult))
 
         if side == "short":
@@ -504,11 +565,12 @@ def evaluate_1h_intraday_stops(
 
             stop_reason = "atr_catastrophe_stop_1h" if eff_mult >= 3.5 else "atr_trailing_stop_1h"
             event_rec = {
-                "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "timestamp_utc": now_utc_str,
                 "stop_bar_utc": str(hit_ts),
                 "symbol": symbol,
                 "side": side,
                 "pocket_sma": pocket_sma,
+                "venue": pos.get("venue", "spot" if side == "long" else "perp"),
                 "atr_mult": eff_mult,
                 "reason": stop_reason,
                 "entry_price": round(entry_price, 8),
@@ -523,9 +585,11 @@ def evaluate_1h_intraday_stops(
                 f"entry={entry_price:.4f} stop_fill={hit_price:.4f} PnL={trade_pnl:+.2f} USD"
             )
         else:
+            _refresh_position_telemetry(pos, last_bar_close, str(last_bar_ts), atr_val=atr_val, default_atr_mult=eff_mult)
             surviving.append(pos)
 
     state["positions"] = surviving
+    state["last_1h_check_utc"] = now_utc_str
     if state_changed:
         os.makedirs(os.path.dirname(state_path), exist_ok=True)
         with open(state_path, "w", encoding="utf-8") as f:
@@ -538,6 +602,11 @@ def evaluate_1h_intraday_stops(
         with open(log_path, "a", encoding="utf-8") as f:
             for rec in triggered:
                 f.write(json.dumps(rec, default=str) + "\n")
+        try:
+            from execution.binance_executor import append_intraday_stop_orders
+            append_intraday_stop_orders(triggered, crypto_dir=c_dir, dry_run=dry_run)
+        except Exception as exc:
+            logger.warning(f"Failed to sync 1H stop exits to execution_logs: {exc}")
 
     return {"checked": len(positions), "triggered": triggered}
 
@@ -866,19 +935,72 @@ def generate_multi_sma_cta_signals(
                 for sym, rk in picks:
                     _open_pocket_pos(sym, "short", min(pocket_cash, (leg_budget / float(basket_size)) * _vol_scalar(sym)), is_sp=True, rank_score=rk)
 
+        # Refresh daily mark-to-market & stop telemetry for every position in this pocket
+        for p in pocket_positions:
+            psym = p["symbol"]
+            px_now = (
+                float(panel.usdt_close.at[sig_dt, psym])
+                if (psym in panel.usdt_close.columns and pd.notna(panel.usdt_close.at[sig_dt, psym]))
+                else float(p.get("entry_price", 0.0))
+            )
+            atr_now = (
+                float(ind["alt_atr"].at[sig_dt, psym])
+                if (psym in ind["alt_atr"].columns and pd.notna(ind["alt_atr"].at[sig_dt, psym]))
+                else np.nan
+            )
+            _refresh_position_telemetry(
+                p,
+                last_price=px_now,
+                price_ts_str=f"{signal_candle_str} 23:59:59",
+                atr_val=atr_now,
+                default_atr_mult=float(catastrophe_atr_mult),
+            )
+
         state["pockets"][pk]["cash"] = round(pocket_cash, 6)
         kept_positions.extend(pocket_positions)
 
     state["positions"] = kept_positions
     state["cash"] = round(sum(float(v.get("cash", 0.0)) for v in state["pockets"].values()), 6)
     state["strategy_mode"] = "multi_sma_cta_3pockets"
+    state["last_daily_signal_date"] = signal_candle_str
+    state["last_daily_run_utc"] = decision_utc_str
 
     if save_outputs:
         signals_dir = os.path.join(c_dir, "signals")
         os.makedirs(signals_dir, exist_ok=True)
         signal_path = os.path.join(signals_dir, f"{signal_candle_str}.json")
+        report_to_save = dict(report)
+        if os.path.exists(signal_path):
+            try:
+                with open(signal_path, "r", encoding="utf-8") as f:
+                    prev_rep = json.load(f)
+                if isinstance(prev_rep, dict):
+                    if prev_rep.get("entries") and not report_to_save.get("entries"):
+                        report_to_save["entries"] = prev_rep["entries"]
+                    elif prev_rep.get("entries") and report_to_save.get("entries"):
+                        seen_e = {(e.get("pocket_sma"), e.get("symbol"), e.get("side")) for e in prev_rep["entries"]}
+                        merged_e = list(prev_rep["entries"])
+                        for e in report_to_save["entries"]:
+                            k = (e.get("pocket_sma"), e.get("symbol"), e.get("side"))
+                            if k not in seen_e:
+                                merged_e.append(e)
+                                seen_e.add(k)
+                        report_to_save["entries"] = merged_e
+                    if prev_rep.get("exits") and not report_to_save.get("exits"):
+                        report_to_save["exits"] = prev_rep["exits"]
+                    elif prev_rep.get("exits") and report_to_save.get("exits"):
+                        seen_x = {(x.get("pocket_sma"), x.get("symbol"), x.get("side"), x.get("reason")) for x in prev_rep["exits"]}
+                        merged_x = list(prev_rep["exits"])
+                        for x in report_to_save["exits"]:
+                            k = (x.get("pocket_sma"), x.get("symbol"), x.get("side"), x.get("reason"))
+                            if k not in seen_x:
+                                merged_x.append(x)
+                                seen_x.add(k)
+                        report_to_save["exits"] = merged_x
+            except Exception:
+                pass
         with open(signal_path, "w", encoding="utf-8") as f:
-            json.dump(report, f, indent=2, default=str)
+            json.dump(report_to_save, f, indent=2, default=str)
         os.makedirs(os.path.dirname(state_path), exist_ok=True)
         with open(state_path, "w", encoding="utf-8") as f:
             json.dump(state, f, indent=2, default=str)

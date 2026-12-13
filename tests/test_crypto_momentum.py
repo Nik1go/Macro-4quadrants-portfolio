@@ -1491,6 +1491,195 @@ class TestHourlyStopsFundingAndWalkForward(unittest.TestCase):
                 places=3,
             )
 
+    def test_live_paper_order_merge_hourly_mtm_and_reconciliation(self):
+        from execution.binance_executor import execute_signals
+        from signals.generate_signals import evaluate_1h_intraday_stops
+        from monitoring.portfolio_tracker import (
+            enrich_positions_mark_to_market,
+            get_intraday_nav_history,
+            get_unified_order_history,
+            update_intraday_monitoring,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            crypto_dir = os.path.join(tmp, "crypto")
+            alt_u_daily = os.path.join(crypto_dir, "ALT_USDT")
+            alt_u_1h = os.path.join(tmp, "crypto_1h", "ALT_USDT")
+            os.makedirs(alt_u_daily, exist_ok=True)
+            os.makedirs(alt_u_1h, exist_ok=True)
+
+            # Seed daily CSVs (for ATR=0.40 on UNIUSDT and BTCUSDT close)
+            dates = pd.date_range("2026-11-15", periods=25, freq="D")
+            pd.DataFrame({
+                "date": dates.strftime("%Y-%m-%d"),
+                "open": np.full(25, 4.0), "high": np.full(25, 4.2), "low": np.full(25, 3.8), "close": np.full(25, 4.0),
+                "volume": np.full(25, 100000.0),
+            }).to_csv(os.path.join(alt_u_daily, "UNIUSDT.csv"), index=False)
+            pd.DataFrame({
+                "date": dates.strftime("%Y-%m-%d"),
+                "open": np.full(25, 90000.0), "high": np.full(25, 91000.0), "low": np.full(25, 89000.0), "close": np.full(25, 90000.0),
+                "volume": np.full(25, 10000.0),
+            }).to_csv(os.path.join(alt_u_daily, "BTCUSDT.csv"), index=False)
+
+            # Seed 1H Parquets (UNIUSDT drops from 4.0 -> 3.60 -> Short profit = +10%)
+            h_ts = pd.date_range("2026-12-10 00:00:00", periods=4, freq="h")
+            pd.DataFrame({
+                "timestamp": h_ts,
+                "open": [4.00, 3.90, 3.80, 3.70],
+                "high": [4.05, 3.95, 3.85, 3.75],
+                "low": [3.85, 3.75, 3.65, 3.55],
+                "close": [3.90, 3.80, 3.70, 3.60],
+                "volume": [1000.0] * 4,
+                "quote_volume": [3800.0] * 4,
+            }).to_parquet(os.path.join(alt_u_1h, "UNIUSDT.parquet"), index=False)
+            pd.DataFrame({
+                "timestamp": h_ts,
+                "open": [90000.0] * 4, "high": [90500.0] * 4, "low": [89500.0] * 4, "close": [90100.0] * 4,
+                "volume": [100.0] * 4, "quote_volume": [9000000.0] * 4,
+            }).to_parquet(os.path.join(alt_u_1h, "BTCUSDT.parquet"), index=False)
+
+            # 1) execute_signals preserves pocket_sma & does NOT wipe orders on same-day empty rerun
+            sig_rep = {
+                "date": "2026-12-09",
+                "entries": [
+                    {"symbol": "UNIUSDT", "side": "short", "pocket_sma": 40, "venue": "perp", "qty": 100.0, "entry_price": 4.0, "size_cash": 400.0},
+                    {"symbol": "UNIUSDT", "side": "short", "pocket_sma": 50, "venue": "perp", "qty": 100.0, "entry_price": 4.0, "size_cash": 400.0},
+                ],
+                "exits": [],
+            }
+            log1 = execute_signals(sig_rep, dry_run=True, crypto_dir=crypto_dir)
+            self.assertEqual(len(log1["orders"]), 2)
+            self.assertEqual({o["pocket_sma"] for o in log1["orders"]}, {40, 50})
+
+            # Re-run on same date with empty entries/exits -> MUST preserve the 2 original orders!
+            log2 = execute_signals({"date": "2026-12-09", "entries": [], "exits": []}, dry_run=True, crypto_dir=crypto_dir)
+            self.assertEqual(len(log2["orders"]), 2)
+
+            # 2) Seed state.json with 3 open positions (2 logged + 1 legacy unlogged in SMA 60)
+            state = {
+                "initial_cash": 10000.0,
+                "cash": 8800.0,
+                "realized_pnl": 0.0,
+                "pockets": {
+                    "40": {"cash": 2933.33, "regime": "BEAR"},
+                    "50": {"cash": 2933.33, "regime": "BEAR"},
+                    "60": {"cash": 2933.34, "regime": "BEAR"},
+                },
+                "positions": [
+                    {"symbol": "UNIUSDT", "side": "short", "pocket_sma": 40, "venue": "perp", "atr_mult": 4.0, "entry_price": 4.0, "qty": 100.0, "entry_date": "2026-12-09", "trough": 4.0},
+                    {"symbol": "UNIUSDT", "side": "short", "pocket_sma": 50, "venue": "perp", "atr_mult": 4.0, "entry_price": 4.0, "qty": 100.0, "entry_date": "2026-12-09", "trough": 4.0},
+                    {"symbol": "UNIUSDT", "side": "short", "pocket_sma": 60, "venue": "perp", "atr_mult": 4.0, "entry_price": 4.0, "qty": 100.0, "entry_date": "2026-12-09", "trough": 4.0},
+                ],
+            }
+            with open(os.path.join(crypto_dir, "state.json"), "w", encoding="utf-8") as f:
+                json.dump(state, f)
+
+            # 3) Hourly 1H stop check updates trough & telemetry on surviving positions
+            stop_res = evaluate_1h_intraday_stops(crypto_dir=crypto_dir, hourly_usdt_dir=alt_u_1h, atr_period=14, atr_mult=4.0)
+            self.assertEqual(stop_res["checked"], 3)
+            self.assertEqual(len(stop_res["triggered"]), 0)
+
+            # 4) Multiple hourly monitoring snapshots produce multiple intraday NAV points on the same day
+            s1 = update_intraday_monitoring(crypto_dir=crypto_dir, hourly_usdt_dir=alt_u_1h, source="dag_1h", now_utc="2026-12-10T04:05:00Z")
+            s2 = update_intraday_monitoring(crypto_dir=crypto_dir, hourly_usdt_dir=alt_u_1h, source="dag_1h", now_utc="2026-12-10T05:05:00Z")
+            self.assertAlmostEqual(s1["unrealized_pnl"], 120.0, places=2)  # 3 * (4.0 - 3.6) * 100 = +$120
+            self.assertAlmostEqual(s2["nav"], 10120.0, places=2)
+            intra_df = get_intraday_nav_history(crypto_dir=crypto_dir)
+            self.assertEqual(len(intra_df), 2)
+
+            # 5) Enriched MtM + Unified order history reconciliation detects the 1 unlogged position cleanly
+            with open(os.path.join(crypto_dir, "state.json"), "r", encoding="utf-8") as f:
+                st_reloaded = json.load(f)
+            enr, msum = enrich_positions_mark_to_market(st_reloaded, crypto_dir=crypto_dir, hourly_usdt_dir=alt_u_1h)
+            self.assertEqual(len(enr), 3)
+            self.assertAlmostEqual(enr[0]["mark_price"], 3.60, places=4)
+            self.assertAlmostEqual(enr[0]["unrealized_pnl_pct"], 10.0, places=2)
+            self.assertGreater(enr[0]["stop_price"], 3.60)
+            self.assertGreater(enr[0]["distance_to_stop_pct"], 0.0)
+            self.assertAlmostEqual(msum["nav"], 10120.0, places=2)
+
+            orders_df, recon = get_unified_order_history(crypto_dir=crypto_dir, state=st_reloaded)
+            self.assertEqual(len(orders_df), 2)
+            self.assertEqual(recon["n_open_positions"], 3)
+            self.assertEqual(len(recon["unlogged_open_positions"]), 1)
+            self.assertEqual(recon["unlogged_open_positions"][0]["pocket"], "SMA 60")
+
+    def test_long_altcoin_filters_hybrid_core_and_ablation_runner(self):
+        import event_study as es
+        import research_walkforward as rwf
+
+        dates = pd.date_range("2024-01-01", periods=220, freq="D")
+        btc_c = np.linspace(40000.0, 68000.0, 220)
+        # CLEANUSDT lags BTC until day 140 (after 130d warmup), then breaks out cleanly -> fresh & not overextended
+        clean_c = np.concatenate([
+            np.linspace(100.0, 120.0, 140),
+            np.linspace(120.0, 260.0, 80),
+        ])
+        # FOMOUSDT spikes vertically +250% in 2 days on day 140 -> blocked by No-FOMO (ALT/BTC ext > +20%)
+        fomo_c = np.concatenate([
+            np.linspace(50.0, 60.0, 140),
+            np.array([150.0, 220.0]),
+            np.linspace(210.0, 70.0, 78),
+        ])
+
+        usdt_close = pd.DataFrame({"BTCUSDT": btc_c, "CLEANUSDT": clean_c, "FOMOUSDT": fomo_c}, index=dates)
+        usdt_open = usdt_close.shift(1).bfill()
+        usdt_high = np.maximum(usdt_open, usdt_close) * 1.005
+        usdt_low = np.minimum(usdt_open, usdt_close) * 0.995
+        usdt_qvol = pd.DataFrame({"BTCUSDT": 1e9, "CLEANUSDT": 8e7, "FOMOUSDT": 9e7}, index=dates)
+        fresh_u = pd.DataFrame(True, index=dates, columns=usdt_close.columns)
+        alt_btc = pd.DataFrame({"CLEANBTC": clean_c / btc_c, "FOMOBTC": fomo_c / btc_c}, index=dates)
+        fresh_b = pd.DataFrame(True, index=dates, columns=alt_btc.columns)
+
+        panel = es.MarketPanel(
+            dates=dates,
+            usdt_open=usdt_open,
+            usdt_high=usdt_high,
+            usdt_low=usdt_low,
+            usdt_close=usdt_close,
+            usdt_quote_vol=usdt_qvol,
+            fresh_usdt=fresh_u,
+            alt_btc_close=alt_btc,
+            fresh_btc=fresh_b,
+            daily_universe={},
+        )
+
+        # Hybrid 60% Core Spot BTC + 40% Fresh/No-FOMO Alts with Fast SMA20 Exit must hold BOTH BTCUSDT & CLEANUSDT
+        cfg_hyb = es.StrategyConfig(
+            start_date="2024-05-15",
+            allow_long=True,
+            allow_short=False,
+            basket_size=6,
+            long_basket_size=2,
+            long_btc_only=False,
+            long_btc_core_weight=0.60,
+            long_max_breakout_age=15,
+            long_max_alt_btc_ext=0.20,
+            long_min_ker_30d=0.25,
+            long_fast_exit_sma=20,
+            entry_mode="regime_3state",
+            exit_mode="catastrophe_plus_regime",
+            sma_period=40,
+            alt_rank_window=20,
+            alt_rank_mode="risk_adj",
+            use_vol_filter=False,
+            use_basket_stop=False,
+            use_hourly_stops=False,
+            use_vol_targeting=True,
+            target_ann_vol=0.50,
+        )
+        res_hyb = es.run_event_and_portfolio_study(panel, cfg_hyb, compute_ci=False)
+        syms_traded = set(res_hyb["trades_df"]["symbol"])
+        self.assertIn("BTCUSDT", syms_traded)
+        self.assertIn("CLEANUSDT", syms_traded)
+        self.assertNotIn("FOMOUSDT", syms_traded)
+
+        # Full Long-sleeve ablation runner returns all 13 Long-only variants + 6 Full L+S variants
+        ab = rwf.run_long_sleeve_ablation_study(panel, start_date="2024-05-15", smas=(40, 50))
+        self.assertEqual(len(ab["long_only_df"]), 13)
+        self.assertEqual(len(ab["full_ls_df"]), 6)
+        self.assertIn("ex_top1_return_pct", ab["long_only_df"].columns)
+
 
 if __name__ == "__main__":
     unittest.main()

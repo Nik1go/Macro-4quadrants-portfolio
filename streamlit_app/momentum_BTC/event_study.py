@@ -78,6 +78,13 @@ class StrategyConfig:
     alt_rank_window: int = 3
     alt_rank_mode: str = "raw"  # "raw" (pct_change) or "risk_adj" (return / realized vol = Sharpe rank)
     long_btc_only: bool = False  # If True, Bull regime allocates directly to Long BTCUSDT instead of alts
+    long_basket_size: Optional[int] = None  # Optional override for Long altcoin slots (e.g. 2 or 3 while Short uses 6)
+    long_btc_core_weight: float = 0.0  # Hybrid BULL sleeve: e.g. 0.60 = 60% Spot BTC + 40% Strongest Spot Alts
+    long_max_breakout_age: Optional[int] = None  # Fresh breakout cap: max consecutive days ALT/BTC > SMA (e.g. 15)
+    long_max_alt_btc_ext: Optional[float] = None  # No-FOMO cap: max (ALT/BTC / SMA - 1) at entry (e.g. 0.20)
+    long_min_ker_30d: Optional[float] = None  # Trend cleanliness: min 30d Kaufman Efficiency Ratio (e.g. 0.25)
+    long_max_breadth: Optional[float] = None  # Anti-euphoria cap: max fraction of Top-20 with ALT/BTC > SMA (e.g. 0.75)
+    long_fast_exit_sma: Optional[int] = None  # Faster ALT/BTC invalidation exit for Long alts only (e.g. 20)
     use_neutral_spread: bool = False  # In regime_3state NEUTRAL days, hold market-neutral Long Spot BTC + Short Perp Weakest Alts
     neutral_spread_gross: float = 1.0  # Gross capital budget of neutral/always-on spread (1.0 = 50% BTC + 50% Alts, vol-targeted)
 
@@ -842,9 +849,28 @@ def _precompute_indicators_for_config(panel: MarketPanel, cfg: StrategyConfig) -
         alt_btc_sma = alt_btc_ff1.rolling(alt_sma_p, min_periods=alt_sma_p).mean()
         alt_btc_above = _consecutive_true(alt_btc_ff1 > alt_btc_sma, cfg.effective_alt_btc_confirm())
         alt_btc_below = _consecutive_true(alt_btc_ff1 < alt_btc_sma, cfg.effective_alt_btc_confirm())
+        alt_btc_dist_sma = (alt_btc_ff1 / alt_btc_sma.where(alt_btc_sma > 0)) - 1.0
+        # Consecutive days ALT/BTC > SMA (breakout freshness)
+        ab_raw_arr = (alt_btc_ff1 > alt_btc_sma).fillna(False).to_numpy(dtype=np.int32)
+        streak_arr = np.zeros_like(ab_raw_arr)
+        for r_i in range(len(ab_raw_arr)):
+            if r_i == 0:
+                streak_arr[r_i] = ab_raw_arr[r_i]
+            else:
+                streak_arr[r_i] = np.where(ab_raw_arr[r_i] == 1, streak_arr[r_i - 1] + 1, 0)
+        alt_btc_streak_above = pd.DataFrame(streak_arr, index=alt_btc_ff1.index, columns=alt_btc_ff1.columns)
+        if cfg.long_fast_exit_sma is not None and int(cfg.long_fast_exit_sma) > 1:
+            fs_p = int(cfg.long_fast_exit_sma)
+            alt_btc_sma_fast = alt_btc_ff1.rolling(fs_p, min_periods=fs_p).mean()
+            alt_btc_below_fast = _consecutive_true(alt_btc_ff1 < alt_btc_sma_fast, cfg.effective_alt_btc_confirm())
+        else:
+            alt_btc_below_fast = pd.DataFrame(index=panel.dates)
     else:
         alt_btc_above = pd.DataFrame(index=panel.dates)
         alt_btc_below = pd.DataFrame(index=panel.dates)
+        alt_btc_dist_sma = pd.DataFrame(index=panel.dates)
+        alt_btc_streak_above = pd.DataFrame(index=panel.dates)
+        alt_btc_below_fast = pd.DataFrame(index=panel.dates)
 
     all_cols = list(usdt_close_ff1.columns)
     alt_cols = [c for c in all_cols if c != "BTCUSDT"]
@@ -852,6 +878,13 @@ def _precompute_indicators_for_config(panel: MarketPanel, cfg: StrategyConfig) -
     raw_alt_rank = usdt_close_ff1[alt_cols].pct_change(rk_w, fill_method=None)
     daily_ret_all = usdt_close_ff1[all_cols].pct_change(1, fill_method=None).where(panel.fresh_usdt[all_cols])
     daily_ret = daily_ret_all[alt_cols]
+
+    # 30-day Kaufman Efficiency Ratio (trend cleanliness: |P_t - P_{t-30}| / sum(|dP|))
+    ker_abs_sum = usdt_close_ff1[alt_cols].diff().abs().rolling(30, min_periods=15).sum()
+    alt_ker_30d = (
+        (usdt_close_ff1[alt_cols] - usdt_close_ff1[alt_cols].shift(30)).abs()
+        / ker_abs_sum.where(ker_abs_sum > 1e-12)
+    ).where(panel.fresh_usdt[alt_cols])
 
     if cfg.alt_rank_mode == "risk_adj":
         rk_vol = daily_ret.rolling(max(5, rk_w), min_periods=max(5, rk_w // 2)).std() * np.sqrt(float(rk_w))
@@ -947,6 +980,10 @@ def _precompute_indicators_for_config(panel: MarketPanel, cfg: StrategyConfig) -
         "btc_vol_ok": btc_vol_ok,
         "alt_btc_above": alt_btc_above,
         "alt_btc_below": alt_btc_below,
+        "alt_btc_dist_sma": alt_btc_dist_sma,
+        "alt_btc_streak_above": alt_btc_streak_above,
+        "alt_btc_below_fast": alt_btc_below_fast,
+        "alt_ker_30d": alt_ker_30d,
         "alt_rank_ret": alt_rank_ret,
         "daily_ret": daily_ret,
         "alt_ann_vol": alt_ann_vol,
@@ -1162,14 +1199,20 @@ def run_event_and_portfolio_study(
                     bsym_pos = psym[:-4] + "BTC"
                     if pside == "short" and bsym_pos in ind["alt_btc_above"].columns and bool(ind["alt_btc_above"].at[sig_dt, bsym_pos]):
                         exit_reason = "alt_btc_invalidation"
-                    elif (
-                        pside == "long"
-                        and not is_spread_pos
-                        and cfg.exit_mode != "asymmetric_structural"
-                        and bsym_pos in ind["alt_btc_below"].columns
-                        and bool(ind["alt_btc_below"].at[sig_dt, bsym_pos])
-                    ):
-                        exit_reason = "alt_btc_invalidation"
+                    elif pside == "long" and not is_spread_pos and psym != "BTCUSDT":
+                        if (
+                            cfg.long_fast_exit_sma is not None
+                            and not ind["alt_btc_below_fast"].empty
+                            and bsym_pos in ind["alt_btc_below_fast"].columns
+                            and bool(ind["alt_btc_below_fast"].at[sig_dt, bsym_pos])
+                        ):
+                            exit_reason = "alt_btc_fast_invalidation"
+                        elif (
+                            cfg.exit_mode != "asymmetric_structural"
+                            and bsym_pos in ind["alt_btc_below"].columns
+                            and bool(ind["alt_btc_below"].at[sig_dt, bsym_pos])
+                        ):
+                            exit_reason = "alt_btc_invalidation"
 
                 if exit_reason is None and cfg.exit_mode == "daily_swing_invalidation":
                     if pside == "short" and psym in ind["alt_swing_high"].columns:
@@ -1416,6 +1459,60 @@ def run_event_and_portfolio_study(
                             continue
 
                     is_btc_only_long = bool(cfg.long_btc_only and candidate_side == "long")
+                    is_hybrid_long = bool(
+                        candidate_side == "long"
+                        and not is_btc_only_long
+                        and 0.0 < float(cfg.long_btc_core_weight) < 1.0
+                    )
+
+                    # Hybrid BULL mode: open Core Spot BTC sleeve first before evaluating Satellite Long Alts
+                    if is_hybrid_long and equity_cash > 1.0:
+                        has_core_btc = any(p["symbol"] == "BTCUSDT" and p["side"] == "long" for p in open_positions)
+                        if not has_core_btc and bool(panel.fresh_usdt.at[sig_dt, "BTCUSDT"]) and bool(panel.fresh_usdt.at[exec_dt, "BTCUSDT"]):
+                            bo_b = float(panel.usdt_open.at[exec_dt, "BTCUSDT"])
+                            bh_b = float(panel.usdt_high.at[exec_dt, "BTCUSDT"])
+                            bl_b = float(panel.usdt_low.at[exec_dt, "BTCUSDT"])
+                            be_b, _ = _modeled_entry_price("long", bo_b, bh_b, bl_b, cfg.exec_delay_mode, cfg.delay_bps)
+                            if pd.notna(be_b) and be_b > 0:
+                                cur_pf_eq_h = equity_cash + sum(p["notional"] for p in open_positions)
+                                core_budget = cur_pf_eq_h * float(cfg.long_btc_core_weight) * regime_scale
+                                if cfg.use_vol_targeting and "BTCUSDT" in ind["alt_ann_vol"].columns and sig_dt in ind["alt_ann_vol"].index:
+                                    bvol_h = ind["alt_ann_vol"].at[sig_dt, "BTCUSDT"]
+                                    if pd.notna(bvol_h) and float(bvol_h) > 0.05:
+                                        core_budget *= min(1.0, float(cfg.target_ann_vol) / float(bvol_h))
+                                core_alloc = min(core_budget, equity_cash)
+                                if core_alloc > 1.0:
+                                    equity_cash -= core_alloc
+                                    has_1h_b = has_hourly_root and (_get_symbol_1h_bars_by_day(panel, "BTCUSDT", cfg.hourly_data_root) is not None)
+                                    c_btc_ex = float(panel.usdt_close.at[exec_dt, "BTCUSDT"])
+                                    open_positions.append({
+                                        "event_id": None,
+                                        "symbol": "BTCUSDT",
+                                        "side": "long",
+                                        "signal_dt": sig_dt,
+                                        "entry_dt": exec_dt,
+                                        "entry_idx": exec_idx,
+                                        "raw_entry_px": bo_b,
+                                        "modeled_entry_px": be_b,
+                                        "notional": core_alloc,
+                                        "funding_pnl_usd": 0.0,
+                                        "portfolio_equity_at_entry": max(1.0, cur_pf_eq_h),
+                                        "peak": be_b if has_1h_b else max(be_b, c_btc_ex),
+                                        "trough": be_b if has_1h_b else min(be_b, c_btc_ex),
+                                        "streak": 0,
+                                        "univ_source": univ_source,
+                                    })
+
+                    # Optional Long Altseason anti-euphoria breadth cap (% of Top-20 with ALT/BTC > SMA)
+                    if candidate_side == "long" and not is_btc_only_long and cfg.long_max_breadth is not None and not ind["alt_btc_above"].empty:
+                        n_above_b = sum(
+                            1 for s_b in active_univ
+                            if (s_b[:-4] + "BTC") in ind["alt_btc_above"].columns and bool(ind["alt_btc_above"].at[sig_dt, s_b[:-4] + "BTC"])
+                        )
+                        breadth_val = n_above_b / max(1, len(active_univ))
+                        if breadth_val > float(cfg.long_max_breadth):
+                            continue
+
                     eligible = []
                     if is_btc_only_long:
                         if bool(panel.fresh_usdt.at[sig_dt, "BTCUSDT"]) and bool(panel.fresh_usdt.at[exec_dt, "BTCUSDT"]):
@@ -1424,13 +1521,28 @@ def run_event_and_portfolio_study(
                         for sym in active_univ:
                             if not bool(panel.fresh_usdt.at[sig_dt, sym]) or not bool(panel.fresh_usdt.at[exec_dt, sym]):
                                 continue
+                            bsym = sym[:-4] + "BTC"
                             if cfg.use_alt_btc_filter:
-                                bsym = sym[:-4] + "BTC"
                                 if candidate_side == "long":
                                     if bsym not in ind["alt_btc_above"].columns or not bool(ind["alt_btc_above"].at[sig_dt, bsym]):
                                         continue
                                 else:
                                     if bsym not in ind["alt_btc_below"].columns or not bool(ind["alt_btc_below"].at[sig_dt, bsym]):
+                                        continue
+
+                            # Optional Long Altcoin quality / anti-FOMO filters
+                            if candidate_side == "long":
+                                if cfg.long_max_breakout_age is not None and bsym in ind["alt_btc_streak_above"].columns:
+                                    st_age = ind["alt_btc_streak_above"].at[sig_dt, bsym]
+                                    if pd.notna(st_age) and int(st_age) > int(cfg.long_max_breakout_age):
+                                        continue
+                                if cfg.long_max_alt_btc_ext is not None and bsym in ind["alt_btc_dist_sma"].columns:
+                                    ab_ext = ind["alt_btc_dist_sma"].at[sig_dt, bsym]
+                                    if pd.notna(ab_ext) and float(ab_ext) > float(cfg.long_max_alt_btc_ext):
+                                        continue
+                                if cfg.long_min_ker_30d is not None and sym in ind["alt_ker_30d"].columns:
+                                    ker_v = ind["alt_ker_30d"].at[sig_dt, sym]
+                                    if pd.isna(ker_v) or float(ker_v) < float(cfg.long_min_ker_30d):
                                         continue
 
                             # Funding Rate filters (Shorts: avoid crowded negative funding; Longs: avoid crowded positive funding bleed)
@@ -1496,12 +1608,17 @@ def run_event_and_portfolio_study(
                     if not eligible:
                         continue
 
+                    side_basket_slots = (
+                        int(cfg.long_basket_size)
+                        if (candidate_side == "long" and not is_btc_only_long and cfg.long_basket_size is not None)
+                        else basket_slots
+                    )
                     if cfg.use_alt_ranking:
                         eligible.sort(key=lambda x: x[1], reverse=(candidate_side == "long"))
-                        selected_items = eligible[:basket_slots]
+                        selected_items = eligible[:side_basket_slots]
                     else:
                         # Without momentum ranking: select top-K most liquid eligible (active_univ is volume-ranked)
-                        selected_items = eligible[:basket_slots]
+                        selected_items = eligible[:side_basket_slots]
 
                     selected_syms = [x[0] for x in selected_items]
                     sel_sym = selected_syms[0]
@@ -1541,7 +1658,12 @@ def run_event_and_portfolio_study(
                     move_start_dt = panel.dates[move_start_idx]
 
                     held_syms = {p["symbol"] for p in open_positions}
-                    free_slots = basket_slots - len(open_positions)
+                    held_for_slots = (
+                        [p for p in open_positions if p["symbol"] != "BTCUSDT"]
+                        if is_hybrid_long
+                        else open_positions
+                    )
+                    free_slots = side_basket_slots - len(held_for_slots)
                     picks_for_pf = [s for s in selected_syms if s not in held_syms][:free_slots] if (free_slots > 0 and equity_cash > 1.0) else []
                     took_in_pf = len(picks_for_pf) > 0
 
@@ -1623,16 +1745,17 @@ def run_event_and_portfolio_study(
                     # Open positions in available basket slots (equal-weight OR inverse-volatility targeting, scaled by multi-horizon consensus)
                     if picks_for_pf:
                         cur_pf_eq = equity_cash + sum(p["notional"] for p in open_positions)
-                        eff_slots = 1.0 if is_btc_only_long else float(basket_slots)
+                        sleeve_frac = (1.0 - float(cfg.long_btc_core_weight)) if is_hybrid_long else 1.0
+                        eff_slots = 1.0 if is_btc_only_long else float(side_basket_slots)
                         eff_free = 1.0 if is_btc_only_long else float(free_slots)
-                        base_slot_budget = min(equity_cash / eff_free, (cur_pf_eq / eff_slots) * regime_scale)
+                        base_slot_budget = min(equity_cash / eff_free, (cur_pf_eq * sleeve_frac / eff_slots) * regime_scale)
                         for psym in picks_for_pf:
                             alloc = base_slot_budget
                             if cfg.use_vol_targeting and psym in ind["alt_ann_vol"].columns and sig_dt in ind["alt_ann_vol"].index:
                                 avol = ind["alt_ann_vol"].at[sig_dt, psym]
                                 if pd.notna(avol) and float(avol) > 0.05:
                                     scalar = min(1.0, float(cfg.target_ann_vol) / float(avol))
-                                    alloc = min(equity_cash, (cur_pf_eq / eff_slots) * scalar * regime_scale)
+                                    alloc = min(equity_cash, (cur_pf_eq * sleeve_frac / eff_slots) * scalar * regime_scale)
                             if alloc <= 1.0 or alloc > equity_cash + 1e-6:
                                 continue
                             alloc = min(alloc, equity_cash)
