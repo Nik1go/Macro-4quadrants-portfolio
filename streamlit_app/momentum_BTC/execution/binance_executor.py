@@ -270,6 +270,7 @@ def execute_signals(signal_report, dry_run=True, crypto_dir=None):
         order["is_spread"] = bool(entry.get("is_spread", False))
         order["qty"] = qty
         order["entry_price"] = entry.get("entry_price")
+        order["entry_timestamp_utc"] = entry.get("entry_timestamp_utc") or order["timestamp"]
         order["size_cash"] = entry.get("size_cash")
         execution_log["orders"].append(order)
 

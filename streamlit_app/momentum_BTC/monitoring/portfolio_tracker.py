@@ -108,6 +108,109 @@ def load_latest_market_prices(symbols, crypto_dir=None, hourly_usdt_dir=None):
     return out
 
 
+def format_utc_datetime(raw_ts, fallback_date=""):
+    """
+    Format a timestamp into a clean human-readable UTC string (`YYYY-MM-DD HH:MM UTC`).
+    If the raw value is date-only (`YYYY-MM-DD`) without an hour component, preserves the
+    date without fabricating an artificial time.
+    """
+    s = str(raw_ts).strip() if raw_ts is not None else ""
+    if not s or s.lower() in ("none", "nan", "nat", "-"):
+        fb = str(fallback_date).strip() if fallback_date is not None else ""
+        return fb if fb else "-"
+
+    has_time = ("T" in s) or (":" in s)
+    if not has_time:
+        return s[:10] if len(s) >= 10 else s
+
+    try:
+        ts = pd.Timestamp(s)
+        if pd.isna(ts):
+            return s
+        if ts.tzinfo is not None:
+            ts = ts.tz_convert("UTC")
+        return ts.strftime("%Y-%m-%d %H:%M UTC")
+    except Exception:
+        return s
+
+
+def _resolve_position_entry_timestamp(pos, data_dir, exec_cache, sig_cache):
+    """
+    Resolve the exact UTC trigger timestamp of an open position in priority order:
+    1. `pos["entry_timestamp_utc"]` / `pos["entry_time_utc"]` stored in `state.json`
+    2. Matching entry order timestamp in `execution_logs/{entry_date}.json`
+    3. `decision_timestamp_utc` (or entry timestamp) in `signals/{entry_date}.json`
+    4. Fallback to `entry_date` (date-only).
+    """
+    direct_ts = pos.get("entry_timestamp_utc") or pos.get("entry_time_utc")
+    entry_date_str = str(pos.get("entry_date", "") or "").strip()
+    if direct_ts:
+        return format_utc_datetime(direct_ts, fallback_date=entry_date_str)
+
+    if entry_date_str and data_dir:
+        sym = str(pos.get("symbol", ""))
+        side = str(pos.get("side", "")).lower()
+        pocket_sma = pos.get("pocket_sma")
+
+        # 2. Check execution_logs/{entry_date}.json
+        if entry_date_str not in exec_cache:
+            log_path = os.path.join(data_dir, "execution_logs", f"{entry_date_str}.json")
+            orders_list = []
+            if os.path.exists(log_path):
+                try:
+                    with open(log_path, "r", encoding="utf-8") as f:
+                        log_data = json.load(f)
+                    if isinstance(log_data, dict) and isinstance(log_data.get("orders"), list):
+                        orders_list = log_data["orders"]
+                except Exception:
+                    orders_list = []
+            exec_cache[entry_date_str] = orders_list
+
+        orders_list = exec_cache.get(entry_date_str, [])
+        exact_ts = None
+        fallback_ts = None
+        for o in orders_list:
+            if o.get("signal_type") != "entry":
+                continue
+            if o.get("symbol") != sym:
+                continue
+            cand_ts = o.get("entry_timestamp_utc") or o.get("timestamp")
+            if not cand_ts:
+                continue
+            o_side = str(o.get("position_side", "")).lower()
+            o_pk = o.get("pocket_sma")
+            if pocket_sma is not None and o_pk == pocket_sma and (not o_side or o_side == side):
+                exact_ts = cand_ts
+                break
+            if fallback_ts is None and (not o_side or o_side == side):
+                fallback_ts = cand_ts
+        if exact_ts or fallback_ts:
+            return format_utc_datetime(exact_ts or fallback_ts, fallback_date=entry_date_str)
+
+        # 3. Check signals/{entry_date}.json
+        if entry_date_str not in sig_cache:
+            sig_path = os.path.join(data_dir, "signals", f"{entry_date_str}.json")
+            sig_data = None
+            if os.path.exists(sig_path):
+                try:
+                    with open(sig_path, "r", encoding="utf-8") as f:
+                        sig_data = json.load(f)
+                except Exception:
+                    sig_data = None
+            sig_cache[entry_date_str] = sig_data
+
+        sig_data = sig_cache.get(entry_date_str)
+        if isinstance(sig_data, dict):
+            for e in sig_data.get("entries", []) or []:
+                if e.get("symbol") == sym and (pocket_sma is None or e.get("pocket_sma") == pocket_sma):
+                    if e.get("entry_timestamp_utc"):
+                        return format_utc_datetime(e["entry_timestamp_utc"], fallback_date=entry_date_str)
+            if sig_data.get("decision_timestamp_utc"):
+                return format_utc_datetime(sig_data["decision_timestamp_utc"], fallback_date=entry_date_str)
+
+    return format_utc_datetime(entry_date_str, fallback_date="-")
+
+
 def enrich_positions_mark_to_market(state, crypto_dir=None, hourly_usdt_dir=None, atr_period=14):
     """
     Compute live Mark-to-Market valuation, unrealized PnL, exact 1H ATR stop price,
@@ -121,6 +224,8 @@ def enrich_positions_mark_to_market(state, crypto_dir=None, hourly_usdt_dir=None
     syms_needed = [p.get("symbol") for p in positions if p.get("symbol")] + ["BTCUSDT"]
     price_map = load_latest_market_prices(syms_needed, crypto_dir=data_dir, hourly_usdt_dir=hourly_usdt_dir)
     atr_cache = {}
+    exec_cache = {}
+    sig_cache = {}
 
     now_utc = datetime.now(timezone.utc)
     enriched = []
@@ -182,6 +287,7 @@ def enrich_positions_mark_to_market(state, crypto_dir=None, hourly_usdt_dir=None
                 dist_stop_pct = ((mark_px - stop_px) / mark_px) * 100.0
 
         entry_date_str = str(pos.get("entry_date", ""))
+        entry_ts_utc = _resolve_position_entry_timestamp(pos, data_dir, exec_cache, sig_cache)
         age_days = np.nan
         try:
             if entry_date_str:
@@ -200,6 +306,7 @@ def enrich_positions_mark_to_market(state, crypto_dir=None, hourly_usdt_dir=None
             "symbol": sym,
             "side": side.upper(),
             "entry_date": entry_date_str,
+            "entry_timestamp_utc": entry_ts_utc,
             "age_days": age_days,
             "entry_price": entry_px,
             "mark_price": mark_px,
@@ -307,6 +414,8 @@ def update_intraday_monitoring(
 
     # Sync live mark-to-market telemetry back into state.json
     for pos, enr in zip(state.get("positions", []), enriched):
+        if not pos.get("entry_timestamp_utc") and enr.get("entry_timestamp_utc") and ":" in str(enr["entry_timestamp_utc"]):
+            pos["entry_timestamp_utc"] = enr["entry_timestamp_utc"]
         pos["last_price"] = round(enr["mark_price"], 8)
         pos["last_price_utc"] = enr["mark_ts"]
         pos["unrealized_pnl"] = round(enr["unrealized_pnl"], 4)
@@ -478,9 +587,11 @@ def get_unified_order_history(crypto_dir=None, state=None, limit_files=180):
                         seen_stops.add((order.get("symbol"), order.get("pocket_sma"), stop_bar))
                     qty_val = float(order.get("quantity", order.get("qty", 0.0)) or 0.0)
                     pocket_sma = order.get("pocket_sma")
+                    raw_ts = order.get("stop_bar_utc") or order.get("entry_timestamp_utc") or order.get("timestamp") or log_date
                     rows.append({
                         "date": log_date,
-                        "timestamp": order.get("stop_bar_utc") or order.get("timestamp") or log_date,
+                        "timestamp": raw_ts,
+                        "timestamp_utc": format_utc_datetime(raw_ts, fallback_date=log_date),
                         "pocket_sma": pocket_sma,
                         "pocket": f"SMA {pocket_sma}" if pocket_sma else "-",
                         "venue": str(order.get("venue", "")).upper() or "-",
@@ -513,9 +624,12 @@ def get_unified_order_history(crypto_dir=None, state=None, limit_files=180):
                     seen_stops.add(key)
                     pos_side = str(ev.get("side", "short")).lower()
                     pocket_sma = ev.get("pocket_sma")
+                    raw_ts = stop_bar or ev.get("timestamp_utc", "")
+                    ev_date = stop_bar[:10] if stop_bar else str(ev.get("timestamp_utc", ""))[:10]
                     rows.append({
-                        "date": stop_bar[:10] if stop_bar else str(ev.get("timestamp_utc", ""))[:10],
-                        "timestamp": stop_bar or ev.get("timestamp_utc", ""),
+                        "date": ev_date,
+                        "timestamp": raw_ts,
+                        "timestamp_utc": format_utc_datetime(raw_ts, fallback_date=ev_date),
                         "pocket_sma": pocket_sma,
                         "pocket": f"SMA {pocket_sma}" if pocket_sma else "-",
                         "venue": str(ev.get("venue", "spot" if pos_side == "long" else "perp")).upper(),
@@ -560,6 +674,7 @@ def get_unified_order_history(crypto_dir=None, state=None, limit_files=180):
                     "symbol": p.get("symbol", ""),
                     "side": str(p.get("side", "")).upper(),
                     "entry_date": p.get("entry_date", ""),
+                    "entry_timestamp_utc": format_utc_datetime(p.get("entry_timestamp_utc"), fallback_date=p.get("entry_date", "")),
                     "entry_price": p.get("entry_price"),
                     "qty": p.get("qty"),
                 })

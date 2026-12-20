@@ -757,39 +757,45 @@ def render():
         process_df = pd.DataFrame([
             {
                 "Étape": "1. Collecte 1D (00h05 UTC)",
-                "Fréquence": "Quotidienne",
+                "Fréquence": "Quotidienne (dag_crypto_momentum)",
                 "Rôle Exact": "Télécharge strictement les bougies 1D clôturées (J-1) avec relecture 3j, déduplication et préservation des paires délistées.",
                 "Garantie": "Zéro lookahead / zéro bougie partielle",
             },
             {
                 "Étape": "2. Univers Point-in-Time",
-                "Fréquence": "Quotidienne",
+                "Fréquence": "Quotidienne (00h05 UTC)",
                 "Rôle Exact": "Archive le Top-20 volume USDT réel du jour dans daily_universe.json (hors stablecoins/leveraged tokens).",
                 "Garantie": "Zéro biais du survivant",
             },
             {
                 "Étape": "3. Sorties Structurelles",
-                "Fréquence": "Quotidienne (00h05)",
+                "Fréquence": "Quotidienne (00h05 UTC)",
                 "Rôle Exact": "Clôture si le régime BTC se rompt (2j), si ALT/BTC < SMA/2 (Long Alts), si ALT/BTC > SMA (Shorts), ou si une paire est délistée.",
                 "Garantie": "Coupe vite les faux départs sans être chassé par le bruit 1H",
             },
             {
                 "Étape": "4. Entrées & Vol Targeting",
-                "Fréquence": "Quotidienne (00h05)",
+                "Fréquence": "Quotidienne (00h05 UTC)",
                 "Rôle Exact": "Dimensionne chaque slot à 50 % de volatilité annualisée cible : poids = min(1.0, 50% / vol_20j). Aucun levier (> 1x interdit), aucun Kelly.",
                 "Garantie": "Même budget de risque sur BTC (~50% vol) et Alts (~110% vol)",
             },
             {
-                "Étape": "5. Filet Catastrophe 1H",
+                "Étape": "5. Collecte 1H & Futures",
+                "Fréquence": "Horaire (XXh05 UTC · dag_crypto_momentum_1h)",
+                "Rôle Exact": "Télécharge chaque heure les bougies 1H clôturées (Parquet, overlap 6h) et archive Funding 8H, Open Interest et ratios Whales/Retails.",
+                "Garantie": "Données horaires fraîches et sans trou pour le live monitoring",
+            },
+            {
+                "Étape": "6. Filet Catastrophe 1H",
                 "Fréquence": "Horaire (XXh05 UTC)",
                 "Rôle Exact": "Rejoue chaque heure les bougies 1H clôturées (gaps inclus) : coupe toute position qui touche 4.0 x ATR(14) depuis son pic/creux.",
                 "Garantie": "Protection contre les short-squeezes / krachs soudains",
             },
             {
-                "Étape": "6. Suivi MtM & Journal",
+                "Étape": "7. Live Monitoring MtM & Journal",
                 "Fréquence": "Horaire (XXh05 UTC)",
-                "Rôle Exact": "Recalcule la NAV Mark-to-Market heure par heure (nav_history_intraday.csv) et fusionne les ordres sans écrasement.",
-                "Garantie": "Traçabilité 100 % cohérente entre state.json et ordres",
+                "Rôle Exact": "Valorise state.json aux derniers prix 1H, ajoute un snapshot horaire de NAV (nav_history_intraday.csv) pour Streamlit et fusionne les ordres sans écrasement.",
+                "Garantie": "Live monitoring à jour heure par heure & traçabilité 100 % cohérente",
             },
         ])
         st.dataframe(process_df, use_container_width=True, hide_index=True)
@@ -1107,9 +1113,16 @@ def render():
                         pk_mtm = sum(p["mtm_value"] for p in pk_enr)
                         pk_upnl = sum(p["unrealized_pnl"] for p in pk_enr)
                         pk_upnl_pct = (pk_upnl / pk_notional) * 100.0 if pk_notional > 1e-9 else 0.0
+                        pk_triggers = sorted({
+                            str(p.get("entry_timestamp_utc") or p.get("entry_date") or "").strip()
+                            for p in pk_enr
+                            if str(p.get("entry_timestamp_utc") or p.get("entry_date") or "").strip() not in ("", "-")
+                        })
+                        pk_trigger_lbl = pk_triggers[-1] if pk_triggers else "-"
                         pk_rows.append({
                             "Poche": f"SMA {pk_k}",
                             "Régime": pv.get("regime", "NEUTRAL"),
+                            "Déclenchement (UTC)": pk_trigger_lbl,
                             "Cash ($)": round(pk_cash, 2),
                             "Notionnel Entrée ($)": round(pk_notional, 2),
                             "Valeur MtM ($)": round(pk_mtm, 2),
@@ -1153,7 +1166,7 @@ def render():
                                 "Symbol": p["symbol"],
                                 "Side": p["side"],
                                 "Venue": p["venue"],
-                                "Entry Date": p["entry_date"],
+                                "Déclenchement (UTC)": p.get("entry_timestamp_utc") or p["entry_date"],
                                 "Jours": int(p["age_days"]) if pd.notna(p["age_days"]) else None,
                                 "Entry $": p["entry_price"],
                                 "Prix Actuel $": p["mark_price"],
@@ -1195,11 +1208,23 @@ def render():
                             dist_v = grp["distance_to_stop_pct"].dropna()
                             dist_min = float(dist_v.min()) if not dist_v.empty else np.nan
                             pockets_str = ", ".join(sorted(grp["pocket_label"].unique()))
+                            ts_col = "entry_timestamp_utc" if "entry_timestamp_utc" in grp.columns else "entry_date"
+                            trig_vals = sorted({
+                                str(v).strip() for v in grp[ts_col].dropna().tolist()
+                                if str(v).strip() not in ("", "-")
+                            })
+                            if not trig_vals:
+                                trig_str = "-"
+                            elif len(trig_vals) == 1:
+                                trig_str = trig_vals[0]
+                            else:
+                                trig_str = f"{trig_vals[0]} → {trig_vals[-1]}"
                             agg_rows.append({
                                 "Symbol": sym,
                                 "Side": side,
                                 "Poches Actives": pockets_str,
                                 "Nb Poches": len(grp),
+                                "Déclenchement (UTC)": trig_str,
                                 "Qty Totale": tot_qty,
                                 "Prix Moyen Entrée $": w_entry,
                                 "Prix Actuel $": mark_px,
@@ -1320,6 +1345,8 @@ def render():
 
                 if not table_orders_df.empty:
                     disp_df = table_orders_df.copy()
+                    if "timestamp_utc" not in disp_df.columns:
+                        disp_df["timestamp_utc"] = disp_df["timestamp"].fillna(disp_df["date"])
                     disp_df["Qty"] = disp_df["qty"].apply(
                         lambda q: f"{q:,.4f}" if q and q < 1000 else (f"{q:,.2f}" if q else "-")
                     )
@@ -1333,11 +1360,11 @@ def render():
                         lambda x: f"${float(x):+,.2f}" if pd.notna(x) else "-"
                     )
                     view_cols = [
-                        "date", "pocket", "venue", "symbol", "side", "type",
+                        "timestamp_utc", "pocket", "venue", "symbol", "side", "type",
                         "Qty", "Entry $", "Exit $", "PnL $", "reason", "status",
                     ]
                     rename_map = {
-                        "date": "Date",
+                        "timestamp_utc": "Date / Heure (UTC)",
                         "pocket": "Poche",
                         "venue": "Venue",
                         "symbol": "Symbol",

@@ -336,6 +336,7 @@ def generate_daily_signals(indicators, state=None, basket_size=BASKET_SIZE):
                 signal["price_reference"] = f"closed_candle_{signal_candle_str}_23h59_utc"
                 signal["qty"] = qty
                 signal["entry_date"] = signal_candle_str
+                signal["entry_timestamp_utc"] = decision_utc_str
                 signal["size_cash"] = size_per_slot
                 report["entries"].append(signal)
 
@@ -345,6 +346,7 @@ def generate_daily_signals(indicators, state=None, basket_size=BASKET_SIZE):
                     "entry_price": entry_price,
                     "qty": qty,
                     "entry_date": signal_candle_str,
+                    "entry_timestamp_utc": decision_utc_str,
                     "trough": entry_price,
                 })
                 state["cash"] -= size_per_slot
@@ -941,6 +943,7 @@ def generate_multi_sma_cta_signals(
                 "entry_price": px,
                 "qty": qty,
                 "entry_date": signal_candle_str,
+                "entry_timestamp_utc": decision_utc_str,
                 "peak": px,
                 "trough": px,
             }
@@ -963,6 +966,7 @@ def generate_multi_sma_cta_signals(
                 "breakout_age_days": int(breakout_age) if breakout_age is not None else None,
                 "fast_exit_sma": fast_exit_p if (side == "long" and sym != "BTCUSDT") else None,
                 "entry_date": signal_candle_str,
+                "entry_timestamp_utc": decision_utc_str,
             })
 
         # STEP 2 (Pocket): Entries per 3-State Regime
