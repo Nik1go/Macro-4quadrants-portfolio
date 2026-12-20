@@ -1680,6 +1680,20 @@ class TestHourlyStopsFundingAndWalkForward(unittest.TestCase):
         self.assertEqual(len(ab["full_ls_df"]), 6)
         self.assertIn("ex_top1_return_pct", ab["long_only_df"].columns)
 
+        # Plateau stability + summary runner works cleanly on compact grid
+        lp = rwf.run_long_plateau_and_walkforward_study(
+            panel,
+            start_date="2024-05-15",
+            fresh_values=(10, 15),
+            exit_sma_values=(15, 20),
+            smas=(40, 50),
+            run_wf=False,
+        )
+        # 1 LS0 + 2x2 LS1 + 2x2 LS3 = 9 rows
+        self.assertEqual(len(lp["plateau_df"]), 9)
+        self.assertIn("LS1_Alts3", lp["plateau_summary"])
+        self.assertIn("LS3_Hybrid50", lp["plateau_summary"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1348,6 +1348,297 @@ def run_long_sleeve_ablation_study(
     }
 
 
+def run_long_plateau_and_walkforward_study(
+    panel: es.MarketPanel,
+    start_date: str = "2021-05-01",
+    end_date: Optional[str] = None,
+    archived_only: bool = False,
+    fresh_values: Tuple[int, ...] = (10, 15, 20, 25),
+    exit_sma_values: Tuple[int, ...] = (15, 20, 25, 30),
+    smas: Tuple[int, ...] = (40, 50, 60),
+    run_wf: bool = True,
+    initial_train_days: int = 365,
+    test_fold_days: int = 90,
+    init_cash: float = 10000.0,
+) -> Dict[str, object]:
+    """
+    1. Stability Plateau Grid:
+       Evaluates `Fresh ∈ {10, 15, 20, 25}` x `FastExitSMA ∈ {15, 20, 25, 30}` on the real
+       3-Pocket Multi-SMA Ensemble (`40/50/60`) for BOTH:
+       - `LS1` (100% Top-3 Spot Alts in BULL + Top-6 Perp Shorts in BEAR)
+       - `LS3` (Hybrid 50% Spot BTC + 50% Top-3 Spot Alts in BULL + Top-6 Perp Shorts in BEAR)
+       benchmarked directly against `LS0` (Prod 100% Spot BTC + Top-6 Perp Shorts).
+    2. Strict Chronological Blind Walk-Forward Validation + Deflated Sharpe Ratio (DSR):
+       On expanding Train folds, picks among `SpotBTC` vs `LS1(Fresh, Exit)` vs `LS3(Fresh, Exit)`
+       using neighborhood-regularized Sharpe (zero future lookahead), then trades BLIND on the
+       next 90d test fold with the 3-Pocket Ensemble (`40/50/60`), comparing Blind OOS against
+       static `LS0`, static `LS1(15,20)`, and static `LS3(15,20)` on the exact same OOS window.
+    """
+    has_1h = panel.hourly_data_dir is not None and os.path.isdir(panel.hourly_data_dir)
+    has_funding = panel.funding_daily is not None and not panel.funding_daily.empty
+    btc_close = panel.usdt_close["BTCUSDT"]
+
+    base_ls = es.StrategyConfig(
+        start_date=start_date,
+        end_date=end_date,
+        top_n=20,
+        archived_only=archived_only,
+        allow_long=True,
+        allow_short=True,
+        basket_size=6,
+        long_basket_size=3,
+        long_btc_only=False,
+        entry_mode="regime_3state",
+        exit_mode="catastrophe_plus_regime",
+        sma_period=50,
+        alt_rank_window=30,
+        alt_rank_mode="risk_adj",
+        use_skew_filter=False,
+        use_vol_filter=False,
+        use_btc_move_filter=False,
+        use_btc_trend_filter=True,
+        use_alt_btc_filter=True,
+        use_confirm_days=True,
+        use_alt_ranking=True,
+        use_atr_stop=True,
+        use_hourly_stops=has_1h,
+        catastrophe_atr_mult=4.0,
+        use_basket_stop=False,
+        use_vol_targeting=True,
+        target_ann_vol=0.50,
+        use_funding_pnl=has_funding,
+        spot_long_zero_funding=True,
+        use_funding_filter=has_funding,
+        min_short_funding_3d_ann=-0.20,
+    )
+
+    def _eval_3p(mode_lbl: str, fresh_v: Optional[int], exit_v: Optional[int], cfg: es.StrategyConfig) -> dict:
+        ens = es.run_multi_sma_ensemble_study(panel, cfg, smas=smas, init_cash=init_cash)
+        ps = ens["portfolio_stats"]
+        eq_df = ens["equity_df"]
+        tot = float(ps.get("tot_ret_pct", 0.0))
+        dd = float(ps.get("max_dd_pct", 0.0))
+        row = {
+            "mode": mode_lbl,
+            "fresh_days": fresh_v if fresh_v is not None else 0,
+            "fast_exit_sma": exit_v if exit_v is not None else 0,
+            "total_return_pct": tot,
+            "ex_top1_return_pct": float(ps.get("ex_top1_tot_ret_pct", 0.0)),
+            "sharpe": float(ps.get("sharpe", 0.0)),
+            "calmar": round(tot / dd, 2) if dd > 1e-6 else 0.0,
+            "max_dd_pct": dd,
+            "n_trades": int(ps.get("n_trades", 0)),
+            "win_rate_pct": float(ps.get("win_rate_pct", 0.0)),
+        }
+        row.update(compute_btc_benchmark_attribution(eq_df, btc_close, init_cash=init_cash))
+        row.update(_yearly_returns_from_equity(eq_df, init_cash=init_cash))
+        return row
+
+    # 1) Baseline LS0 (Prod 100% Spot BTC / Short 6)
+    ls0_row = _eval_3p("LS0_Prod_SpotBTC", None, None, replace(base_ls, long_btc_only=True))
+
+    # 2) Full 4x4 Stability Plateau for LS1 (100% Alts-3) and LS3 (Hybrid 50% BTC + 50% Alts-3)
+    plateau_rows: List[dict] = [ls0_row]
+    for mode_lbl, core_w in [("LS1_Alts3", 0.0), ("LS3_Hybrid50", 0.50)]:
+        for f_d in fresh_values:
+            for e_s in exit_sma_values:
+                cfg_p = replace(
+                    base_ls,
+                    long_btc_only=False,
+                    long_btc_core_weight=core_w,
+                    long_max_breakout_age=int(f_d),
+                    long_fast_exit_sma=int(e_s),
+                )
+                plateau_rows.append(_eval_3p(mode_lbl, int(f_d), int(e_s), cfg_p))
+
+    plateau_df = pd.DataFrame(plateau_rows)
+
+    # Plateau summary statistics vs LS0
+    plateau_summary = {}
+    ls0_sr = float(ls0_row["sharpe"])
+    ls0_ex1 = float(ls0_row["ex_top1_return_pct"])
+    for mode_lbl in ("LS1_Alts3", "LS3_Hybrid50"):
+        sub = plateau_df[plateau_df["mode"] == mode_lbl]
+        if not sub.empty:
+            plateau_summary[mode_lbl] = {
+                "n_configs": int(len(sub)),
+                "pct_beat_ls0_sharpe": round(100.0 * float((sub["sharpe"] > ls0_sr).mean()), 1),
+                "pct_beat_ls0_ex_top1": round(100.0 * float((sub["ex_top1_return_pct"] > ls0_ex1).mean()), 1),
+                "sharpe_median": round(float(sub["sharpe"].median()), 3),
+                "sharpe_min": round(float(sub["sharpe"].min()), 3),
+                "sharpe_max": round(float(sub["sharpe"].max()), 3),
+                "ret_median_pct": round(float(sub["total_return_pct"].median()), 1),
+                "ex_top1_median_pct": round(float(sub["ex_top1_return_pct"].median()), 1),
+                "max_dd_median_pct": round(float(sub["max_dd_pct"].median()), 1),
+            }
+
+    # 3) Strict Chronological Blind Walk-Forward Validation + DSR
+    wf_out: Dict[str, object] = {"skipped": not run_wf, "folds_df": pd.DataFrame(), "comparison_df": pd.DataFrame(), "dsr": {}}
+    if run_wf:
+        start_ts = pd.Timestamp(start_date)
+        end_ts = pd.Timestamp(end_date) if end_date is not None else panel.dates[-1]
+        valid_dates = panel.dates[(panel.dates >= start_ts) & (panel.dates <= end_ts)]
+
+        if len(valid_dates) >= 150:
+            eff_train = initial_train_days if len(valid_dates) >= initial_train_days + 45 else max(90, int(len(valid_dates) * 0.50))
+            eff_test = test_fold_days if len(valid_dates) >= initial_train_days + 45 else max(30, int(len(valid_dates) * 0.25))
+
+            wf_grid: List[dict] = [{"mode": "LS0_BTC", "fresh": 0, "exit": 0}]
+            for m_lbl in ("LS1_Alts3", "LS3_Hybrid50"):
+                for f_d in (10, 15, 20):
+                    for e_s in (15, 20, 25):
+                        wf_grid.append({"mode": m_lbl, "fresh": f_d, "exit": e_s})
+
+            def _cfg_from_p(p: dict, s_dt: str, e_dt: str) -> es.StrategyConfig:
+                if p["mode"] == "LS0_BTC":
+                    return replace(base_ls, start_date=s_dt, end_date=e_dt, long_btc_only=True)
+                cw = 0.50 if p["mode"] == "LS3_Hybrid50" else 0.0
+                return replace(
+                    base_ls,
+                    start_date=s_dt,
+                    end_date=e_dt,
+                    long_btc_only=False,
+                    long_btc_core_weight=cw,
+                    long_max_breakout_age=int(p["fresh"]),
+                    long_fast_exit_sma=int(p["exit"]),
+                )
+
+            def _wf_dist(a: dict, b: dict) -> int:
+                if a["mode"] != b["mode"]:
+                    return 99
+                return (1 if a["fresh"] != b["fresh"] else 0) + (1 if a["exit"] != b["exit"] else 0)
+
+            fold_rows: List[dict] = []
+            oos_rets: List[pd.Series] = []
+            oos_trades_list: List[pd.DataFrame] = []
+            all_train_srs: List[float] = []
+
+            cursor = eff_train
+            fold_n = 0
+            while cursor < len(valid_dates) - 10:
+                fold_n += 1
+                tr_s = str(valid_dates[0].date())
+                tr_e = str(valid_dates[cursor - 1].date())
+                te_s = str(valid_dates[cursor].date())
+                te_idx = min(len(valid_dates) - 1, cursor + eff_test - 1)
+                te_e = str(valid_dates[te_idx].date())
+
+                # Train strictly on [tr_s, tr_e] using central SMA 50 for fast unbiased ranking
+                tr_recs = []
+                for p in wf_grid:
+                    r_tr = es.run_event_and_portfolio_study(panel, _cfg_from_p(p, tr_s, tr_e), compute_ci=False)
+                    ps_tr = r_tr["portfolio_stats"]
+                    all_train_srs.append(float(ps_tr["sharpe"]))
+                    tr_recs.append({
+                        "params": p,
+                        "train_sharpe": float(ps_tr["sharpe"]),
+                        "train_return_pct": float(ps_tr["tot_ret_pct"]),
+                        "train_max_dd_pct": float(ps_tr["max_dd_pct"]),
+                        "train_n_trades": int(ps_tr["n_trades"]),
+                    })
+
+                best_rec = tr_recs[0]
+                best_sc = -1e9
+                for rec in tr_recs:
+                    nbs = [o["train_sharpe"] for o in tr_recs if _wf_dist(rec["params"], o["params"]) <= 1]
+                    nb_m = float(np.mean(nbs)) if nbs else float(rec["train_sharpe"])
+                    dd_p = 0.008 * max(0.0, float(rec["train_max_dd_pct"]) - 25.0)
+                    sc = 0.5 * float(rec["train_sharpe"]) + 0.5 * nb_m - dd_p
+                    if sc > best_sc:
+                        best_sc = sc
+                        best_rec = rec
+
+                chosen_p = best_rec["params"]
+                # Blind OOS execution on the full 3-Pocket Ensemble (40/50/60)
+                oos_ens = es.run_multi_sma_ensemble_study(panel, _cfg_from_p(chosen_p, te_s, te_e), smas=smas, init_cash=init_cash)
+                ps_oos = oos_ens["portfolio_stats"]
+                eq_oos = oos_ens["equity_df"]
+
+                if not eq_oos.empty and "Momentum_Equity" in eq_oos.columns:
+                    se = eq_oos["Momentum_Equity"].astype(float)
+                    sr = se.pct_change()
+                    sr.iloc[0] = (se.iloc[0] / float(init_cash)) - 1.0
+                    oos_rets.append(sr)
+                if not oos_ens["trades_df"].empty:
+                    tc = oos_ens["trades_df"].copy()
+                    tc["wf_fold"] = fold_n
+                    oos_trades_list.append(tc)
+
+                fold_rows.append({
+                    "fold": fold_n,
+                    "train_window": f"{tr_s} -> {tr_e}",
+                    "test_window": f"{te_s} -> {te_e}",
+                    "chosen_mode": chosen_p["mode"],
+                    "chosen_fresh": chosen_p["fresh"],
+                    "chosen_exit": chosen_p["exit"],
+                    "train_sharpe": round(best_rec["train_sharpe"], 2),
+                    "oos_return_pct": ps_oos["tot_ret_pct"],
+                    "oos_sharpe": ps_oos["sharpe"],
+                    "oos_max_dd_pct": ps_oos["max_dd_pct"],
+                    "oos_trades": ps_oos["n_trades"],
+                })
+                print(
+                    f"  Long-WF Fold {fold_n:2d} [{te_s}..{te_e}] | "
+                    f"Picked: {chosen_p['mode']:<12s} F={chosen_p['fresh']:2d} E={chosen_p['exit']:2d} | "
+                    f"Train SR={best_rec['train_sharpe']:+.2f} -> OOS Ret={ps_oos['tot_ret_pct']:+6.2f}% (SR={ps_oos['sharpe']:+.2f})"
+                )
+                cursor = te_idx + 1
+
+            if oos_rets:
+                stitched_r = pd.concat(oos_rets).sort_index()
+                stitched_r = stitched_r[~stitched_r.index.duplicated(keep="last")]
+                stitched_eq = float(init_cash) * (1.0 + stitched_r).cumprod()
+                stitched_df = pd.DataFrame({"Momentum_Equity": stitched_eq})
+                stitched_tr = pd.concat(oos_trades_list, ignore_index=True) if oos_trades_list else pd.DataFrame()
+                oos_st = es.compute_portfolio_metrics(stitched_df, stitched_tr, init_cash=init_cash)
+                trial_sd = float(np.std(all_train_srs, ddof=1)) if len(all_train_srs) > 5 else 0.40
+                dsr_res = compute_deflated_sharpe_ratio(stitched_r, n_trials=len(wf_grid), trial_sharpe_std=max(0.20, trial_sd))
+
+                # Direct apples-to-apples comparison on the EXACT same Blind OOS date span
+                oos_s = str(stitched_df.index[0].date())
+                oos_e = str(stitched_df.index[-1].date())
+
+                def _cmp_row(lbl: str, eq_d: pd.DataFrame, st_d: dict) -> dict:
+                    tr_v = float(st_d.get("tot_ret_pct", 0.0))
+                    dd_v = float(st_d.get("max_dd_pct", 0.0))
+                    r = {
+                        "strategy_same_oos_window": lbl,
+                        "oos_return_pct": tr_v,
+                        "ex_top1_return_pct": float(st_d.get("ex_top1_tot_ret_pct", np.nan)),
+                        "sharpe": float(st_d.get("sharpe", 0.0)),
+                        "calmar": round(tr_v / dd_v, 2) if dd_v > 1e-6 else 0.0,
+                        "max_dd_pct": dd_v,
+                        "n_trades": int(st_d.get("n_trades", 0)),
+                    }
+                    r.update(compute_btc_benchmark_attribution(eq_d, btc_close, init_cash=init_cash))
+                    return r
+
+                cmp_rows = [_cmp_row("WF_Dynamic_Blind_OOS (19-cfg)", stitched_df, oos_st)]
+                for lbl_s, p_s in [
+                    ("Static_LS0_Prod_SpotBTC (same OOS)", {"mode": "LS0_BTC", "fresh": 0, "exit": 0}),
+                    ("Static_LS1_Alts3_F15_E20 (same OOS)", {"mode": "LS1_Alts3", "fresh": 15, "exit": 20}),
+                    ("Static_LS3_Hybrid50_F15_E20 (same OOS)", {"mode": "LS3_Hybrid50", "fresh": 15, "exit": 20}),
+                ]:
+                    e_s = es.run_multi_sma_ensemble_study(panel, _cfg_from_p(p_s, oos_s, oos_e), smas=smas, init_cash=init_cash)
+                    cmp_rows.append(_cmp_row(lbl_s, e_s["equity_df"], e_s["portfolio_stats"]))
+
+                wf_out = {
+                    "skipped": False,
+                    "oos_window": f"{oos_s} -> {oos_e}",
+                    "n_trials": len(wf_grid),
+                    "folds_df": pd.DataFrame(fold_rows),
+                    "comparison_df": pd.DataFrame(cmp_rows),
+                    "dsr": dsr_res,
+                }
+
+    return {
+        "ls0_row": ls0_row,
+        "plateau_df": plateau_df,
+        "plateau_summary": plateau_summary,
+        "walkforward": wf_out,
+    }
+
+
 def _candidate_grid() -> List[Dict[str, object]]:
     """
     Compact, economically grounded Multi-Horizon CTA Walk-Forward grid (12 configs).
@@ -1699,6 +1990,7 @@ def run_full_walkforward_suite(
     range_study_only: bool = False,
     topn_autopsy_only: bool = False,
     long_study_only: bool = False,
+    long_plateau_only: bool = False,
 ) -> Dict[str, object]:
     """Run studies (Horizons, Tool Selection, Futures Ablation, Multi-Horizon CTA, SMA Plateau, Range Spread, Top-N/Autopsy, Walk-Forward)."""
     if data_dir is not None and os.path.exists(os.path.join(data_dir, "prices_usdt_daily.csv")):
@@ -1738,7 +2030,10 @@ def run_full_walkforward_suite(
     topn_df = pd.DataFrame()
     long_only_df = pd.DataFrame()
     long_full_ls_df = pd.DataFrame()
-    focused_mode = cta_only or sma_plateau_only or range_study_only or topn_autopsy_only or long_study_only
+    long_plateau_df = pd.DataFrame()
+    long_wf_folds_df = pd.DataFrame()
+    long_wf_cmp_df = pd.DataFrame()
+    focused_mode = cta_only or sma_plateau_only or range_study_only or topn_autopsy_only or long_study_only or long_plateau_only
 
     if not focused_mode:
         base_cfg = es.StrategyConfig(
@@ -1819,6 +2114,49 @@ def run_full_walkforward_suite(
         print("\n--- TABLE B: STRATEGIE COMPLETE LONG + SHORT (3-POCHES SMA 40/50/60, SHORT TOP-6 INTACT) ---")
         print(long_full_ls_df.to_string(index=False))
 
+    if long_plateau_only:
+        print("\n[LONG PLATEAU & BLIND WALK-FORWARD] 3-Pocket Ensemble (40/50/60): Fresh {10,15,20,25} x FastExitSMA {15,20,25,30}...")
+        lp_out = run_long_plateau_and_walkforward_study(
+            panel,
+            start_date=start_date,
+            end_date=end_date,
+            archived_only=archived_only,
+            run_wf=not skip_walkforward,
+        )
+        long_plateau_df = lp_out["plateau_df"]
+        ls0_r = lp_out["ls0_row"]
+        print(
+            f"\nBASELINE LS0 (Prod 100% Spot BTC / Short 6): "
+            f"Ret={ls0_r['total_return_pct']:+.1f}% | Ex-Top1={ls0_r['ex_top1_return_pct']:+.1f}% | "
+            f"Sharpe={ls0_r['sharpe']:.2f} | Calmar={ls0_r['calmar']:.2f} | DD=-{ls0_r['max_dd_pct']:.1f}%"
+        )
+        print("\n--- SYNTHESE DES PLATEAUX (16 CONFIGS PAR MODE) ---")
+        print(json.dumps(lp_out["plateau_summary"], indent=2))
+
+        for m_lbl in ("LS1_Alts3", "LS3_Hybrid50"):
+            sub_m = long_plateau_df[long_plateau_df["mode"] == m_lbl]
+            if not sub_m.empty:
+                piv_sr = sub_m.pivot(index="fresh_days", columns="fast_exit_sma", values="sharpe")
+                piv_ex1 = sub_m.pivot(index="fresh_days", columns="fast_exit_sma", values="ex_top1_return_pct")
+                piv_ret = sub_m.pivot(index="fresh_days", columns="fast_exit_sma", values="total_return_pct")
+                print(f"\n>>> MATRICE {m_lbl} — SHARPE RATIO (lignes=Fresh jours, colonnes=FastExit SMA) :")
+                print(piv_sr.to_string())
+                print(f"\n>>> MATRICE {m_lbl} — EX-TOP1 RETURN (%) (lignes=Fresh jours, colonnes=FastExit SMA) :")
+                print(piv_ex1.to_string())
+                print(f"\n>>> MATRICE {m_lbl} — TOTAL RETURN (%) (lignes=Fresh jours, colonnes=FastExit SMA) :")
+                print(piv_ret.to_string())
+
+        lwf = lp_out["walkforward"]
+        if not lwf.get("skipped") and not lwf["comparison_df"].empty:
+            long_wf_folds_df = lwf["folds_df"]
+            long_wf_cmp_df = lwf["comparison_df"]
+            print(f"\n--- BLIND WALK-FORWARD COMPARISON ({lwf.get('oos_window')}) ---")
+            print(long_wf_cmp_df.to_string(index=False))
+            print("\n--- DEFLATED SHARPE RATIO (DSR, Bailey & Lopez de Prado) ---")
+            print(json.dumps(lwf["dsr"], indent=2))
+            mode_counts = long_wf_folds_df["chosen_mode"].value_counts().to_dict()
+            print(f"\nRepartition des choix du Train sur {len(long_wf_folds_df)} folds aveugles : {mode_counts}")
+
     if skip_walkforward or focused_mode:
         wf_res: Dict[str, object] = {"skipped": True, "oos_stats": {}, "oos_benchmark_stats": {}, "dsr": {}}
         print("\n[7/7] Walk-Forward skipped.")
@@ -1855,6 +2193,12 @@ def run_full_walkforward_suite(
         long_only_df.to_csv(os.path.join(output_dir, "long_sleeve_ablation_only.csv"), index=False)
     if not long_full_ls_df.empty:
         long_full_ls_df.to_csv(os.path.join(output_dir, "long_sleeve_ablation_full_ls.csv"), index=False)
+    if not long_plateau_df.empty:
+        long_plateau_df.to_csv(os.path.join(output_dir, "long_plateau_4x4.csv"), index=False)
+    if not long_wf_folds_df.empty:
+        long_wf_folds_df.to_csv(os.path.join(output_dir, "long_wf_folds.csv"), index=False)
+    if not long_wf_cmp_df.empty:
+        long_wf_cmp_df.to_csv(os.path.join(output_dir, "long_wf_comparison.csv"), index=False)
     if isinstance(wf_res.get("folds_df"), pd.DataFrame) and not wf_res["folds_df"].empty:
         wf_res["folds_df"].to_csv(os.path.join(output_dir, "walkforward_folds.csv"), index=False)
     if isinstance(wf_res.get("oos_equity_df"), pd.DataFrame) and not wf_res["oos_equity_df"].empty:
@@ -1904,6 +2248,7 @@ def main():
     parser.add_argument("--range-study", action="store_true", help="Run ONLY the Ensemble 40/50/60 & Market-Neutral Range Spread study R1..R12 (fast ~45s)")
     parser.add_argument("--topn-autopsy", action="store_true", help="Run Top-N universe study (20/30/40/50) + 2022 forensic autopsy (fast ~45s)")
     parser.add_argument("--long-study", action="store_true", help="Run isolated Long Altcoin sleeve ablation (Fresh, No-FOMO, Fast SMA20 Exit, KER, Breadth, Hybrid BTC+Alts)")
+    parser.add_argument("--long-plateau", action="store_true", help="Run Fresh x FastExitSMA 4x4 stability plateau on LS1 & LS3 + Blind Walk-Forward & DSR")
     parser.add_argument("--output-dir", default=None)
     args = parser.parse_args()
 
@@ -1921,6 +2266,7 @@ def main():
         range_study_only=args.range_study,
         topn_autopsy_only=args.topn_autopsy,
         long_study_only=args.long_study,
+        long_plateau_only=args.long_plateau,
     )
 
 
