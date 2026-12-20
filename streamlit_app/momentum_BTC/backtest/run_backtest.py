@@ -78,7 +78,9 @@ def run_offline_backtest(
         f"archived_only={archived_only} | 1H_stops={has_1h} | funding={has_funding}"
     )
 
-    # 1. Production 3-Pocket Multi-SMA CTA Ensemble (1/3 SMA40 + 1/3 SMA50 + 1/3 SMA60)
+    # 1. Production 3-Pocket Multi-SMA Hybrid CTA Ensemble (1/3 SMA40 + 1/3 SMA50 + 1/3 SMA60)
+    # BULL: 50% Core Spot BTC + 50% Satellite Top-3 Fresh Alts (<=15d, Fast Exit ALT/BTC < SMA/2 = 20/25/30)
+    # BEAR: Short Perp Top-6 Weakest Alts (Risk-Adj 30d, Funding >= -20% ann) | NEUTRAL: 100% Cash
     prod_cfg = StrategyConfig(
         start_date=start_date,
         top_n=int(top_n),
@@ -86,7 +88,11 @@ def run_offline_backtest(
         allow_long=True,
         allow_short=True,
         basket_size=6,
-        long_btc_only=True,
+        long_basket_size=3,
+        long_btc_only=False,
+        long_btc_core_weight=0.50,
+        long_max_breakout_age=15,
+        long_fast_exit_half_sma=True,
         entry_mode="regime_3state",
         exit_mode="catastrophe_plus_regime",
         sma_period=50,
@@ -139,17 +145,22 @@ def run_offline_backtest(
     )
     grid_rows = []
     if len(common_dates) > 0:
+        long_leg_specs = [
+            ("Hybrid50_Fresh15", dict(long_btc_only=False, long_btc_core_weight=0.50, long_basket_size=3, long_max_breakout_age=15, long_fast_exit_half_sma=True)),
+            ("SpotBTC_Only", dict(long_btc_only=True, long_btc_core_weight=0.0, long_max_breakout_age=None, long_fast_exit_half_sma=False)),
+            ("Alts3_Fresh15", dict(long_btc_only=False, long_btc_core_weight=0.0, long_basket_size=3, long_max_breakout_age=15, long_fast_exit_half_sma=True)),
+        ]
         for sma_p in (30, 40, 50, 60, 75, 90):
-            for long_mode_lbl, is_btc_long in [("SpotBTC", True), ("SpotAlts", False)]:
+            for long_mode_lbl, long_kw in long_leg_specs:
                 for rank_lbl, rk_w, rk_m in [("Raw14d", 14, "raw"), ("RiskAdj30d", 30, "risk_adj")]:
                     for bsk in (3, 6):
                         c_g = replace(
                             prod_cfg,
                             sma_period=sma_p,
-                            long_btc_only=is_btc_long,
                             alt_rank_window=rk_w,
                             alt_rank_mode=rk_m,
                             basket_size=bsk,
+                            **long_kw,
                         )
                         res_g = run_event_and_portfolio_study(
                             panel, c_g, forced_eval_dates=common_dates, compute_ci=False
@@ -191,10 +202,14 @@ def run_offline_backtest(
     calmar = round(tot_ret / max_dd, 2) if max_dd > 1e-6 else 0.0
 
     summary_payload = {
-        "strategy_mode": "multi_sma_cta_3pockets_40_50_60",
+        "strategy_mode": "multi_sma_cta_3pockets_40_50_60_hybrid50_fresh15_halfsma",
         "sma_pockets": [40, 50, 60],
         "best_sma": 50,
         "basket_size": 6,
+        "long_basket_size": 3,
+        "long_btc_core_weight": 0.50,
+        "long_max_breakout_age": 15,
+        "long_fast_exit_half_sma": True,
         "rank_window": 30,
         "rank_mode": "risk_adj",
         "target_ann_vol": 0.50,

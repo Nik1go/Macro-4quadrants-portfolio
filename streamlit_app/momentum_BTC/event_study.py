@@ -85,6 +85,7 @@ class StrategyConfig:
     long_min_ker_30d: Optional[float] = None  # Trend cleanliness: min 30d Kaufman Efficiency Ratio (e.g. 0.25)
     long_max_breadth: Optional[float] = None  # Anti-euphoria cap: max fraction of Top-20 with ALT/BTC > SMA (e.g. 0.75)
     long_fast_exit_sma: Optional[int] = None  # Faster ALT/BTC invalidation exit for Long alts only (e.g. 20)
+    long_fast_exit_half_sma: bool = False  # If True and long_fast_exit_sma is None, uses sma_period // 2 (40->20, 50->25, 60->30)
     use_neutral_spread: bool = False  # In regime_3state NEUTRAL days, hold market-neutral Long Spot BTC + Short Perp Weakest Alts
     neutral_spread_gross: float = 1.0  # Gross capital budget of neutral/always-on spread (1.0 = 50% BTC + 50% Alts, vol-targeted)
 
@@ -137,6 +138,13 @@ class StrategyConfig:
 
     def effective_alt_btc_sma(self) -> int:
         return int(self.alt_btc_sma_period if self.alt_btc_sma_period is not None else self.sma_period)
+
+    def effective_long_fast_exit_sma(self) -> Optional[int]:
+        if self.long_fast_exit_sma is not None and int(self.long_fast_exit_sma) > 1:
+            return int(self.long_fast_exit_sma)
+        if self.long_fast_exit_half_sma:
+            return max(5, int(self.sma_period) // 2)
+        return None
 
     def effective_btc_confirm(self) -> int:
         return int(self.btc_confirm_days) if self.use_confirm_days else 1
@@ -859,8 +867,8 @@ def _precompute_indicators_for_config(panel: MarketPanel, cfg: StrategyConfig) -
             else:
                 streak_arr[r_i] = np.where(ab_raw_arr[r_i] == 1, streak_arr[r_i - 1] + 1, 0)
         alt_btc_streak_above = pd.DataFrame(streak_arr, index=alt_btc_ff1.index, columns=alt_btc_ff1.columns)
-        if cfg.long_fast_exit_sma is not None and int(cfg.long_fast_exit_sma) > 1:
-            fs_p = int(cfg.long_fast_exit_sma)
+        fs_p = cfg.effective_long_fast_exit_sma()
+        if fs_p is not None and fs_p > 1:
             alt_btc_sma_fast = alt_btc_ff1.rolling(fs_p, min_periods=fs_p).mean()
             alt_btc_below_fast = _consecutive_true(alt_btc_ff1 < alt_btc_sma_fast, cfg.effective_alt_btc_confirm())
         else:
@@ -1201,7 +1209,7 @@ def run_event_and_portfolio_study(
                         exit_reason = "alt_btc_invalidation"
                     elif pside == "long" and not is_spread_pos and psym != "BTCUSDT":
                         if (
-                            cfg.long_fast_exit_sma is not None
+                            cfg.effective_long_fast_exit_sma() is not None
                             and not ind["alt_btc_below_fast"].empty
                             and bsym_pos in ind["alt_btc_below_fast"].columns
                             and bool(ind["alt_btc_below_fast"].at[sig_dt, bsym_pos])

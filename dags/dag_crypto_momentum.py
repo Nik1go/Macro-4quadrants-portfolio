@@ -33,19 +33,23 @@ if MOMENTUM_DIR not in sys.path:
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-# === Strategy Parameters (Validated Multi-SMA 3-Pocket CTA Architecture) ===
-SMA_POCKETS = (40, 50, 60)  # Equal-weight 1/3 SMA40 + 1/3 SMA50 + 1/3 SMA60 pockets
-SMA_PERIOD = 50             # Reference SMA for indicator logging
+# === Strategy Parameters (Validated Multi-SMA 3-Pocket Hybrid CTA Architecture - LS3_Hybrid50) ===
+SMA_POCKETS = (40, 50, 60)      # Equal-weight 1/3 SMA40 + 1/3 SMA50 + 1/3 SMA60 pockets
+SMA_PERIOD = 50                 # Reference SMA for indicator logging
 ROLL_LOOKBACK = 120
-BASKET_SIZE = 6             # Up to 6 weakest Risk-Adjusted 30d Shorts per pocket in BEAR
-RANK_WINDOW = 30            # 30-day Risk-Adjusted Momentum (return / realized vol)
-TARGET_ANN_VOL = 0.50       # 50% annualized target vol (capped at 1.0x leverage)
-CATASTROPHE_ATR_MULT = 4.0  # Wide 1H catastrophe stop (monitored hourly by dag_crypto_momentum_1h)
+BASKET_SIZE = 6                 # Up to 6 weakest Risk-Adjusted 30d Perp Shorts per pocket in BEAR
+LONG_BASKET_SIZE = 3            # Up to 3 strongest Fresh Spot Alts per pocket in BULL Satellite
+LONG_BTC_CORE_WEIGHT = 0.50     # BULL Hybrid: 50% Core Spot BTC + 50% Satellite Top-3 Fresh Spot Alts
+LONG_MAX_BREAKOUT_AGE = 15      # Fresh breakout cap: ALT/BTC > SMA for <= 15 consecutive days
+LONG_FAST_EXIT_HALF_SMA = True  # Fast exit on ALT/BTC < SMA/2 (SMA40->20, SMA50->25, SMA60->30)
+RANK_WINDOW = 30                # 30-day Risk-Adjusted Momentum (return / realized vol)
+TARGET_ANN_VOL = 0.50           # 50% annualized target vol (capped at 1.0x leverage)
+CATASTROPHE_ATR_MULT = 4.0      # Wide 1H catastrophe stop (monitored hourly by dag_crypto_momentum_1h)
 MIN_SHORT_FUNDING_ANN = -0.20
-USE_NEUTRAL_SPREAD = False  # Toggle True if --range-study validates neutral-day BTC/Alt spread
+USE_NEUTRAL_SPREAD = False
 NEUTRAL_SPREAD_GROSS = 1.0
 START_DATE = "2020-01-01"
-DRY_RUN = True  # Set to False to execute on Binance Testnet
+DRY_RUN = True                  # Set to False to execute on Binance Testnet
 
 # === DAG Default Args ===
 default_args = {
@@ -147,16 +151,24 @@ def task_calc_indicators(**kwargs):
 
 
 def task_generate_signals(**kwargs):
-    """Task 3: Generate Multi-SMA 3-Pocket CTA signals (1/3 SMA40 + 1/3 SMA50 + 1/3 SMA60)."""
+    """Task 3: Generate Multi-SMA 3-Pocket Hybrid CTA signals (LS3_Hybrid50: 50% BTC + 50% Top-3 Fresh Alts in BULL / Top-6 Shorts in BEAR)."""
     from signals.generate_signals import generate_multi_sma_cta_signals
 
     print("=" * 60)
-    print(f" TASK 3: Generating Multi-SMA CTA signals (pockets={SMA_POCKETS}, K={BASKET_SIZE}, VT={int(TARGET_ANN_VOL*100)}%)...")
+    print(
+        f" TASK 3: Generating Multi-SMA Hybrid CTA signals "
+        f"(pockets={SMA_POCKETS}, Long=50%BTC+50%Top{LONG_BASKET_SIZE} Fresh<={LONG_MAX_BREAKOUT_AGE}d Exit=SMA/2, "
+        f"Short=Top{BASKET_SIZE}, VT={int(TARGET_ANN_VOL*100)}%)..."
+    )
     print("=" * 60)
 
     report, state = generate_multi_sma_cta_signals(
         smas=SMA_POCKETS,
         basket_size=BASKET_SIZE,
+        long_basket_size=LONG_BASKET_SIZE,
+        long_btc_core_weight=LONG_BTC_CORE_WEIGHT,
+        long_max_breakout_age=LONG_MAX_BREAKOUT_AGE,
+        long_fast_exit_half_sma=LONG_FAST_EXIT_HALF_SMA,
         rank_window=RANK_WINDOW,
         target_ann_vol=TARGET_ANN_VOL,
         catastrophe_atr_mult=CATASTROPHE_ATR_MULT,

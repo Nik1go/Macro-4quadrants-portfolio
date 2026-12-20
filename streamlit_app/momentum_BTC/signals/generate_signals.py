@@ -616,6 +616,10 @@ def generate_multi_sma_cta_signals(
     state: dict = None,
     smas=(40, 50, 60),
     basket_size: int = 6,
+    long_basket_size: int = 3,
+    long_btc_core_weight: float = 0.50,
+    long_max_breakout_age: int = 15,
+    long_fast_exit_half_sma: bool = True,
     rank_window: int = 30,
     target_ann_vol: float = 0.50,
     catastrophe_atr_mult: float = 4.0,
@@ -626,17 +630,20 @@ def generate_multi_sma_cta_signals(
     save_outputs: bool = True,
 ):
     """
-    Production Multi-SMA 3-Pocket CTA Signal Generator (default: 1/3 SMA40 + 1/3 SMA50 + 1/3 SMA60).
+    Production Multi-SMA 3-Pocket Hybrid CTA Signal Generator (default: 1/3 SMA40 + 1/3 SMA50 + 1/3 SMA60).
 
-    Architecture (100% aligned with `event_study.py` backtest):
+    Architecture (100% aligned with `event_study.py` & validated on 697 zero-survivorship Vision pairs):
     - Divides portfolio capital equally across independent SMA pockets (`40`, `50`, `60`).
     - Each pocket evaluates its own 3-State BTC regime on strictly CLOSED daily candles (`J-1`):
-      * BULL (`BTC > SMA` & `SMA_fast > SMA`, 2d): Long Spot `BTCUSDT` (`0%` funding, Vol Target 50%, max 1x).
+      * BULL (`BTC > SMA` & `SMA_fast > SMA`, 2d) -> Hybrid Core/Satellite (`LS3_Hybrid50`, Spot 0% funding, Vol Target 50%):
+          - 50% Core: Long Spot `BTCUSDT`
+          - 50% Satellite: Long Spot Top-3 Strongest Alts (`ALT/BTC > SMA` 2d, Fresh breakout <= 15d,
+            30d Risk-Adjusted Momentum `return/vol` descending, fast exit on `ALT/BTC < SMA/2` = 20/25/30d).
       * BEAR (`BTC < SMA` & `SMA_fast < SMA`, 2d): Short Perp Top-6 Weakest Alts (`ALT/BTC < SMA` 2d,
-        30d Risk-Adjusted Momentum `return/vol`, anti-squeeze funding >= -20% ann, Vol Target 50%).
-      * NEUTRAL (sideways / disagreement): 100% Cash (or Market-Neutral Spread `Long Spot BTC + Short Perp 6 Alts`
-        when `use_neutral_spread=True`).
-    - Daily structural exits (`btc_regime_exit` + `alt_btc_invalidation`) + 1H catastrophe stop (`4.0x ATR`).
+        30d Risk-Adjusted Momentum `return/vol` ascending, anti-squeeze funding >= -20% ann, Vol Target 50%).
+      * NEUTRAL (sideways / disagreement): 100% Cash.
+    - Daily structural exits (`btc_regime_exit`, `alt_btc_fast_invalidation` for Long Alts, `alt_btc_invalidation`
+      for Shorts) + 1H catastrophe stop (`4.0x ATR`).
     """
     import sys
     parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -684,11 +691,17 @@ def generate_multi_sma_cta_signals(
     has_1h_dir = panel.hourly_data_dir is not None and os.path.isdir(panel.hourly_data_dir)
     has_funding = panel.funding_daily is not None and not panel.funding_daily.empty
 
+    core_w = max(0.0, min(1.0, float(long_btc_core_weight)))
+    long_mode_tag = (
+        "btc_only"
+        if core_w >= 0.999
+        else f"hybrid{int(round(core_w * 100))}btc_alts{int(long_basket_size)}_fresh{int(long_max_breakout_age)}_halfsma"
+    )
     report = {
         "date": signal_candle_str,
         "signal_candle_date": signal_candle_str,
         "decision_timestamp_utc": decision_utc_str,
-        "sizing_mode": f"multi_sma_cta_pockets_{'_'.join(str(s) for s in smas_tuple)}_vt{int(target_ann_vol * 100)}_cat{catastrophe_atr_mult}x",
+        "sizing_mode": f"multi_sma_cta_pockets_{'_'.join(str(s) for s in smas_tuple)}_{long_mode_tag}_vt{int(target_ann_vol * 100)}_cat{catastrophe_atr_mult}x",
         "universe_source": univ_source,
         "n_active_universe": len(active_univ),
         "pocket_regimes": {},
@@ -711,13 +724,18 @@ def generate_multi_sma_cta_signals(
         pk = str(sma_p)
         pocket_cash = float(state["pockets"][pk].get("cash", 0.0))
         pocket_positions = [p for p in all_positions if p.get("pocket_sma") == sma_p]
+        fast_exit_p = max(5, int(sma_p) // 2) if long_fast_exit_half_sma else None
 
         cfg = es.StrategyConfig(
             start_date=signal_candle_str,
             allow_long=True,
             allow_short=True,
             basket_size=int(basket_size),
-            long_btc_only=True,
+            long_basket_size=int(long_basket_size),
+            long_btc_only=(core_w >= 0.999),
+            long_btc_core_weight=core_w if core_w < 0.999 else 0.0,
+            long_max_breakout_age=int(long_max_breakout_age) if long_max_breakout_age else None,
+            long_fast_exit_half_sma=bool(long_fast_exit_half_sma),
             entry_mode="regime_3state",
             exit_mode="catastrophe_plus_regime",
             sma_period=int(sma_p),
@@ -753,6 +771,7 @@ def generate_multi_sma_cta_signals(
         report["pocket_regimes"][pk] = {
             "regime": regime_name,
             "btc_sma": round(btc_sma_v, 2) if btc_sma_v is not None else None,
+            "long_fast_exit_sma": fast_exit_p,
         }
         if sma_p == smas_tuple[len(smas_tuple) // 2]:
             report["btc_sma"] = btc_sma_v
@@ -789,6 +808,17 @@ def generate_multi_sma_cta_signals(
                 if exit_reason is None and pside == "short":
                     bsym_pos = psym[:-4] + "BTC"
                     if bsym_pos in ind["alt_btc_above"].columns and bool(ind["alt_btc_above"].at[sig_dt, bsym_pos]):
+                        exit_reason = "alt_btc_invalidation"
+                elif exit_reason is None and pside == "long" and not is_sp and psym != "BTCUSDT":
+                    bsym_pos = psym[:-4] + "BTC"
+                    if (
+                        fast_exit_p is not None
+                        and not ind["alt_btc_below_fast"].empty
+                        and bsym_pos in ind["alt_btc_below_fast"].columns
+                        and bool(ind["alt_btc_below_fast"].at[sig_dt, bsym_pos])
+                    ):
+                        exit_reason = "alt_btc_fast_invalidation"
+                    elif bsym_pos in ind["alt_btc_below"].columns and bool(ind["alt_btc_below"].at[sig_dt, bsym_pos]):
                         exit_reason = "alt_btc_invalidation"
 
                 # Daily catastrophe fallback only when 1H Parquet bars are unavailable for `psym`
@@ -832,6 +862,29 @@ def generate_multi_sma_cta_signals(
 
         pocket_positions = surviving_pocket
 
+        # Helper: select eligible strongest Fresh Long alts for BULL Satellite sleeve
+        def _select_long_alts(held_set):
+            elig = []
+            for sym in active_univ:
+                if sym in held_set or sym == "BTCUSDT":
+                    continue
+                if not bool(panel.fresh_usdt.at[sig_dt, sym]):
+                    continue
+                bsym = sym[:-4] + "BTC"
+                if bsym not in ind["alt_btc_above"].columns or not bool(ind["alt_btc_above"].at[sig_dt, bsym]):
+                    continue
+                if long_max_breakout_age and bsym in ind["alt_btc_streak_above"].columns:
+                    st_age = ind["alt_btc_streak_above"].at[sig_dt, bsym]
+                    if pd.notna(st_age) and int(st_age) > int(long_max_breakout_age):
+                        continue
+                rk = ind["alt_rank_ret"].at[sig_dt, sym] if sym in ind["alt_rank_ret"].columns else np.nan
+                if pd.isna(rk):
+                    continue
+                age_val = int(ind["alt_btc_streak_above"].at[sig_dt, bsym]) if bsym in ind["alt_btc_streak_above"].columns else 0
+                elig.append((sym, float(rk), age_val))
+            elig.sort(key=lambda x: x[1], reverse=True)
+            return elig
+
         # Helper: select eligible weakest Short alts for BEAR or NEUTRAL spread
         def _select_short_alts(held_set):
             elig = []
@@ -867,7 +920,7 @@ def generate_multi_sma_cta_signals(
                     return min(1.0, float(target_ann_vol) / float(av))
             return 1.0
 
-        def _open_pocket_pos(sym: str, side: str, notional: float, is_sp: bool, rank_score: float = 0.0):
+        def _open_pocket_pos(sym: str, side: str, notional: float, is_sp: bool, rank_score: float = 0.0, breakout_age: int = None):
             nonlocal pocket_cash
             if notional <= 1.0 or notional > pocket_cash + 1e-6:
                 return
@@ -891,6 +944,10 @@ def generate_multi_sma_cta_signals(
                 "peak": px,
                 "trough": px,
             }
+            if side == "long" and sym != "BTCUSDT" and fast_exit_p is not None:
+                pos_obj["fast_exit_sma"] = fast_exit_p
+            if breakout_age is not None:
+                pos_obj["breakout_age_days"] = int(breakout_age)
             pocket_positions.append(pos_obj)
             report["entries"].append({
                 "symbol": sym,
@@ -903,15 +960,32 @@ def generate_multi_sma_cta_signals(
                 "qty": round(qty, 6),
                 "size_cash": round(notional, 2),
                 "rank_score_30d_risk_adj": round(rank_score, 4),
+                "breakout_age_days": int(breakout_age) if breakout_age is not None else None,
+                "fast_exit_sma": fast_exit_p if (side == "long" and sym != "BTCUSDT") else None,
                 "entry_date": signal_candle_str,
             })
 
         # STEP 2 (Pocket): Entries per 3-State Regime
         if is_bull and pocket_cash > 1.0:
-            has_btc = any(p["symbol"] == "BTCUSDT" and p["side"] == "long" for p in pocket_positions)
-            if not has_btc and bool(panel.fresh_usdt.at[sig_dt, "BTCUSDT"]):
-                alloc = min(pocket_cash, _pocket_equity() * _vol_scalar("BTCUSDT"))
-                _open_pocket_pos("BTCUSDT", "long", alloc, is_sp=False)
+            pk_eq = _pocket_equity()
+            # 2a. Core Spot BTC sleeve (50% in Hybrid mode, or 100% if core_w >= 1.0)
+            if core_w > 0.0:
+                has_btc = any(p["symbol"] == "BTCUSDT" and p["side"] == "long" for p in pocket_positions)
+                if not has_btc and bool(panel.fresh_usdt.at[sig_dt, "BTCUSDT"]):
+                    alloc_btc = min(pocket_cash, pk_eq * core_w * _vol_scalar("BTCUSDT"))
+                    _open_pocket_pos("BTCUSDT", "long", alloc_btc, is_sp=False)
+
+            # 2b. Satellite Spot Top-3 Fresh Alts sleeve (50% in Hybrid mode, Fresh <= 15d, Exit SMA/2)
+            sat_w = max(0.0, 1.0 - core_w)
+            if sat_w > 0.0 and pocket_cash > 1.0 and int(long_basket_size) > 0:
+                held_long_alts = {p["symbol"] for p in pocket_positions if p["side"] == "long" and p["symbol"] != "BTCUSDT"}
+                free_long_slots = max(0, int(long_basket_size) - len(held_long_alts))
+                if free_long_slots > 0:
+                    long_picks = _select_long_alts(held_long_alts)[:free_long_slots]
+                    slot_base = (pk_eq * sat_w) / float(long_basket_size)
+                    for sym, rk, age_d in long_picks:
+                        alloc_alt = min(pocket_cash, slot_base * _vol_scalar(sym))
+                        _open_pocket_pos(sym, "long", alloc_alt, is_sp=False, rank_score=rk, breakout_age=age_d)
 
         elif is_bear and pocket_cash > 1.0:
             held_s = {p["symbol"] for p in pocket_positions if p["side"] == "short"}
@@ -961,7 +1035,7 @@ def generate_multi_sma_cta_signals(
 
     state["positions"] = kept_positions
     state["cash"] = round(sum(float(v.get("cash", 0.0)) for v in state["pockets"].values()), 6)
-    state["strategy_mode"] = "multi_sma_cta_3pockets"
+    state["strategy_mode"] = "multi_sma_cta_3pockets_hybrid50"
     state["last_daily_signal_date"] = signal_candle_str
     state["last_daily_run_utc"] = decision_utc_str
 

@@ -373,9 +373,22 @@ def _render_sma_plateau_and_attribution_section(plat_df: pd.DataFrame):
         sub["sma"] = sub["variant"].astype(str).str.extract(r"_SMA(\d+)").astype(float)
         return sub.dropna(subset=["sma"]).sort_values("sma").reset_index(drop=True)
 
-    m12_sma = _extract_sma_series("M12_RiskAdj30")
-    m11_sma = _extract_sma_series("M11_Raw14")
-    ens_rows = df[df["variant"].astype(str).str.startswith("M12_RiskAdj30_Ensemble")]
+    # Support both new Hybrid LS3_Hybrid50 plateau CSV and legacy M12_RiskAdj30 / M11_Raw14 CSVs
+    primary_sma = _extract_sma_series("LS3_Hybrid50_Fresh15_HalfSMA")
+    primary_label = "Hybride 50/50 Fresh15 + Exit SMA/2 (Retenu)"
+    ref_sma = _extract_sma_series("M12_SpotBTC_RiskAdj30")
+    ref_label = "Spot BTC Seul + Short 6 (Reference)"
+    ens_rows = df[df["variant"].astype(str).str.startswith("LS3_Hybrid50_Fresh15_HalfSMA_Ensemble")]
+
+    if primary_sma.empty:
+        primary_sma = _extract_sma_series("M12_RiskAdj30")
+        primary_label = "Risk-Adj 30j (Retenu)"
+        ref_sma = _extract_sma_series("M11_Raw14")
+        ref_label = "Brut 14j (Reference)"
+        ens_rows = df[df["variant"].astype(str).str.startswith("M12_RiskAdj30_Ensemble")]
+
+    m12_sma = primary_sma
+    m11_sma = ref_sma
     ens_row = ens_rows.iloc[0] if not ens_rows.empty else None
 
     col_left, col_right = st.columns([1.05, 1.15])
@@ -396,7 +409,7 @@ def _render_sma_plateau_and_attribution_section(plat_df: pd.DataFrame):
             )
             hover_m12 = [
                 (
-                    f"<b>SMA {int(r['sma'])} (Risk-Adj 30j)</b><br>"
+                    f"<b>SMA {int(r['sma'])} ({primary_label})</b><br>"
                     f"Sharpe : {r['sharpe']:.2f}<br>"
                     f"Rendement : {r['total_return_pct']:+.1f}%<br>"
                     f"Calmar : {r['calmar']:.2f} | Max DD : -{r['max_dd_pct']:.1f}%<br>"
@@ -408,7 +421,7 @@ def _render_sma_plateau_and_attribution_section(plat_df: pd.DataFrame):
                 x=m12_sma["sma"],
                 y=m12_sma["sharpe"],
                 mode="lines+markers+text",
-                name="Risk-Adj 30j (Retenu)",
+                name=primary_label,
                 line=dict(color=COLOR_POS_GREEN, width=3.0),
                 marker=dict(size=9, color=COLOR_POS_GREEN),
                 text=[f"{v:.2f}" for v in m12_sma["sharpe"]],
@@ -423,10 +436,10 @@ def _render_sma_plateau_and_attribution_section(plat_df: pd.DataFrame):
                 x=m11_sma["sma"],
                 y=m11_sma["sharpe"],
                 mode="lines+markers",
-                name="Brut 14j (Reference)",
+                name=ref_label,
                 line=dict(color=COLOR_ACCENT, width=1.8, dash="dot"),
                 marker=dict(size=6, color=COLOR_ACCENT),
-                hovertemplate="<b>SMA %{x:.0f} (Brut 14j)</b><br>Sharpe : %{y:.2f}<extra></extra>",
+                hovertemplate=f"<b>SMA %{{x:.0f}} ({ref_label})</b><br>Sharpe : %{{y:.2f}}<extra></extra>",
             ))
 
         if btc_row is not None and pd.notna(btc_row.get("sharpe")):
@@ -589,10 +602,11 @@ def _render_sma_plateau_and_attribution_section(plat_df: pd.DataFrame):
 
 
 def render():
-    st.title("Crypto Momentum Trading - CTA 3 Poches Multi-SMA")
+    st.title("Crypto Momentum Trading - CTA Hybride 3 Poches Multi-SMA")
     st.markdown(
-        "**Architecture Trend-Following asymetrique en 3 poches independantes (1/3 SMA 40, 1/3 SMA 50, 1/3 SMA 60) : "
-        "Long Spot BTC en Bull, Short Perp Top-6 Alts faibles en Bear, 100 % Cash en Range.**"
+        "**Architecture Trend-Following systematisee en 3 poches independantes (1/3 SMA 40, 1/3 SMA 50, 1/3 SMA 60) : "
+        "en BULL, 50 % Core Spot BTC + 50 % Satellite Top-3 Alts Leaders (breakout frais <= 15j, sortie rapide SMA/2) ; "
+        "en BEAR, Short Perp Top-6 Alts faibles ; en RANGE, 100 % Cash.**"
     )
     st.markdown("---")
 
@@ -658,72 +672,155 @@ def render():
     ])
 
     # ══════════════════════════════════════════════════════════════════════════
-    # TAB 1: STRATEGIE & PIPELINE
+    # TAB 1: STRATEGIE & PIPELINE (EXPLICATION COMPLETE DE A A Z)
     # ══════════════════════════════════════════════════════════════════════════
     with tab_strat:
-        st.markdown("### Architecture Retenue : Ensemble CTA 3 Poches (SMA 40 / 50 / 60)")
+        st.markdown("### 1. Philosophie & Intuition Economique (Le Pourquoi du Comment)")
         st.markdown(
             """
-            Le capital est divise en **3 poches independantes a poids egal** (**1/3 sur SMA 40**, **1/3 sur SMA 50**, **1/3 sur SMA 60**).
-            Cette repartition couvre tout le plateau de stabilite valide sur 2023-2026 (697 paires sans biais du survivant), supprime le risque de timing
-            lie au choix d'une seule moyenne mobile, et lisse les transitions entre marches haussiers et baissiers.
+            Le marche crypto obeit a **deux forces structurelles complementaires** :
+            1. **Un regime macro dicte par Bitcoin (`BTCUSDT`)** : lorsque BTC est en tendance haussiere confirmee, la liquidite afflue et cree des vagues de surperformance sur quelques altcoins leaders (*effet de mode* durant plusieurs semaines). Lorsque BTC passe en tendance baissiere, la liquidite se retire et les altcoins faibles chutent beaucoup plus vite que BTC.
+            2. **Une asymetrie structurelle sur les altcoins (`ALT/BTC`)** :
+               - **A la hausse (BULL)**, les altcoins ont un profil de *ticket de loterie* (forte volatilite, pics rapides puis essoufflement). Une poche 100 % altcoins souffre lors des annees de dominance BTC pure (comme 2024), tandis qu'une poche 100 % BTC rate les rotations altcoins. La reponse retenue est donc **Hybride 50 % Core Spot BTC + 50 % Satellite Top-3 Alts Leaders**, en entrant **tot** dans la vague (*breakout frais <= 15j*) et en coupant **vite** des que la mode retombe (*sortie rapide `SMA / 2`*).
+               - **A la baisse (BEAR)**, les altcoins subissent une dilution continue (unlocks VC/equipe, emissions) et des taux de funding Perp structurellement positifs. Vendre a decouvert (Short Perp) un panier diversifie de **6 altcoins structurellement faibles** capte a la fois la derive baissiere et un **carry de funding positif**.
             """
         )
 
         st.markdown("---")
-        col_ent, col_ext = st.columns(2)
+        st.markdown("### 2. Pourquoi 3 Poches Independantes (`1/3 SMA 40` · `1/3 SMA 50` · `1/3 SMA 60`) ?")
+        st.markdown(
+            """
+            Plutot que de tout miser sur une seule moyenne mobile (risque de timing et de sur-ajustement), le capital est divise en **3 poches autonomes a poids egal** :
+            - **Poche 1 (`33.3 %`)** : horizon court-moyen **`SMA 40`** (sortie rapide Long Alts sur **`SMA 20`**).
+            - **Poche 2 (`33.3 %`)** : horizon central **`SMA 50`** (sortie rapide Long Alts sur **`SMA 25`**).
+            - **Poche 3 (`33.3 %`)** : horizon moyen-long **`SMA 60`** (sortie rapide Long Alts sur **`SMA 30`**).
 
-        with col_ent:
-            st.markdown("#### Regles d'Allocation par Poche (Regime 3-Etats BTC)")
+            Cette construction couvre tout le **plateau de stabilite valide sur 697 paires Binance Vision (zero biais du survivant)**, lisse les transitions entre regimes (par ex. 1/3 du capital peut sortir en Cash pendant que les 2/3 restent investis), et elimine le besoin de re-optimisation dynamique.
+            """
+        )
+
+        st.markdown("---")
+        st.markdown("### 3. Les 3 Regimes de Marche & Regles Exactes par Poche")
+        st.caption(
+            "Chaque poche evalue quotidiennement a 00h05 UTC (strictement sur bougies 1D cloturees J-1, zero lookahead) "
+            "son propre regime BTC avec SMA_fast = SMA / 3 :"
+        )
+
+        c_bull, c_bear, c_neut = st.columns(3)
+        with c_bull:
+            st.markdown("#### Regime BULL (Hybride 50/50 Spot)")
             st.markdown(
                 """
-                Chaque poche evalue quotidiennement a **00h05 UTC** (sur bougies cloturees J-1) son propre regime 3-Etats sur BTC (`SMA_fast = SMA / 3`) :
+                **Condition d'entree (obligatoire)** :
+                `BTC > SMA` **et** `SMA_fast > SMA` pendant **2 jours consecutifs**.
 
-                1. **Regime BULL (`BTC > SMA` et `SMA_fast > SMA`, confirme 2j)** :
-                   - **Long Spot `BTCUSDT`** (execution au comptant = **0 % de funding**).
-                   - Capte la tendance haussiere crypto sans subir la dilution structurelle des altcoins contre BTC.
-                2. **Regime BEAR (`BTC < SMA` et `SMA_fast < SMA`, confirme 2j)** :
-                   - **Short Perp sur les 6 altcoins les plus faibles** du Top-20 volume USDT (hors stablecoins).
-                   - Filtre de faiblesse relative : `ALT/BTC < SMA` depuis 2 jours consecutifs.
-                   - Classement : **Momentum 30 jours ajuste du risque (`rendement / volatilite`)** croissant.
-                   - Filtre anti-squeeze : exclut tout altcoin dont le funding annualise 3j est `< -20 %`.
-                   - Profite a la fois de la derive baissiere des alts faibles et d'un **carry de funding positif**.
-                3. **Regime NEUTRAL (desaccord / range lateral)** :
-                   - **100 % Cash** (aucune exposition directionnelle ni spread en range).
+                - **50 % Core — Long Spot `BTCUSDT`**
+                  - Execution Spot (**0 % de funding**).
+                  - Assure la capture de la tendance crypto meme en forte dominance BTC.
+                - **50 % Satellite — Top-3 Alts Leaders (Spot, 0 % funding)**
+                  - Univers : Top-20 volume USDT du jour (point-in-time).
+                  - Force relative : **`ALT/BTC > SMA`** depuis 2 jours.
+                  - **Filtre Fraicheur (`<= 15 jours`)** : l'alt doit etre au-dessus de `ALT/BTC SMA` depuis **au plus 15 jours** (capte le debut de la tendance, evite les fins de cycle deja essoufflees).
+                  - Classement : **Momentum 30j ajuste du risque (`ret_30j / vol_30j`)** decroissant.
+                  - **Sortie rapide demi-fenetre (`SMA / 2`)** : cloture des que `ALT/BTC < SMA(20 / 25 / 30)` pendant 2j.
                 """
             )
-
-        with col_ext:
-            st.markdown("#### Gestion du Risque & Regles de Sortie")
+        with c_bear:
+            st.markdown("#### Regime BEAR (Short Perp Top-6)")
             st.markdown(
                 """
-                - **Volatility Targeting (50 % annualise, levier max 1.0x)** : chaque position est dimensionnee en fonction de sa volatilite realisee 20j (`min(1.0, 50% / vol)`), sans levier ni Kelly.
-                - **Sortie de regime BTC (`btc_regime_exit`, 2j)** : cloture a la cloture journaliere des que le regime BULL ou BEAR se rompt.
-                - **Invalidation structurelle `ALT/BTC`** (Shorts) : cloture a la cloture journaliere si `ALT/BTC` repasse au-dessus de sa SMA pendant 2 jours consecutifs (immunisee aux meches intraday).
-                - **Filet de securite catastrophe 1H (`4.0 x ATR(14)`)** : surveille **chaque heure** par le DAG 1H sur bougies horaires reelles (gaps inclus) pour couper uniquement les squeezes / krachs extremes sans etre chasse par le bruit normal.
-                - **Protection liquidite / delistage** : sortie automatique si une paire devient inactive.
+                **Condition d'entree** :
+                `BTC < SMA` **et** `SMA_fast < SMA` pendant **2 jours consecutifs**.
+
+                - **100 % de la poche — Short Perp sur les 6 Alts les plus faibles**
+                  - Univers : Top-20 volume USDT du jour (hors stablecoins).
+                  - Faiblesse relative : **`ALT/BTC < SMA`** depuis 2 jours consecutifs.
+                  - Classement : **Momentum 30j ajuste du risque (`ret_30j / vol_30j`)** croissant (les plus faibles et les plus reguliers a la baisse).
+                  - **Filtre anti-squeeze funding** : exclut tout alt dont le funding annualise 3j est `< -20 %` (evite les shorts surpeuples).
+                  - **Sortie structurelle** : si le regime BTC s'inverse ou si `ALT/BTC > SMA` pendant 2 jours.
+                """
+            )
+        with c_neut:
+            st.markdown("#### Regime NEUTRAL (Range / Chop)")
+            st.markdown(
+                """
+                **Condition** :
+                Desaccord entre le prix BTC et sa `SMA_fast` (ni BULL ni BEAR confirme).
+
+                - **100 % Cash**
+                  - Aucune position directionnelle ni spread en range.
+                  - Protege le capital contre les faux signaux et le *whipsaw* des marches sans direction.
                 """
             )
 
         st.markdown("---")
-        with st.expander("Hypotheses testees et ecartees par la recherche empirique", expanded=False):
+        st.markdown("### 4. Processus Operationnel Pas-a-Pas & Gestion du Risque")
+        process_df = pd.DataFrame([
+            {
+                "Etape": "1. Collecte 1D (00h05 UTC)",
+                "Frequence": "Quotidienne",
+                "Role Exact": "Telecharge strictement les bougies 1D cloturees (J-1) avec relecture 3j, deduplication et preservation des paires delistees.",
+                "Garantie": "Zero lookahead / zero bougie partielle",
+            },
+            {
+                "Etape": "2. Univers Point-in-Time",
+                "Frequence": "Quotidienne",
+                "Role Exact": "Archive le Top-20 volume USDT reel du jour dans daily_universe.json (hors stablecoins/leveraged tokens).",
+                "Garantie": "Zero biais du survivant",
+            },
+            {
+                "Etape": "3. Sorties Structurelles",
+                "Frequence": "Quotidienne (00h05)",
+                "Role Exact": "Cloture si le regime BTC se rompt (2j), si ALT/BTC < SMA/2 (Long Alts), si ALT/BTC > SMA (Shorts), ou si une paire est delistee.",
+                "Garantie": "Coupe vite les faux departs sans etre chasse par le bruit 1H",
+            },
+            {
+                "Etape": "4. Entrees & Vol Targeting",
+                "Frequence": "Quotidienne (00h05)",
+                "Role Exact": "Dimensionne chaque slot a 50 % de volatilite annualisee cible : poids = min(1.0, 50% / vol_20j). Aucun levier (> 1x interdit), aucun Kelly.",
+                "Garantie": "Meme budget de risque sur BTC (~50% vol) et Alts (~110% vol)",
+            },
+            {
+                "Etape": "5. Filet Catastrophe 1H",
+                "Frequence": "Horaire (XXh05 UTC)",
+                "Role Exact": "Rejoue chaque heure les bougies 1H cloturees (gaps inclus) : coupe toute position qui touche 4.0 x ATR(14) depuis son pic/creux.",
+                "Garantie": "Protection contre les short-squeezes / krachs soudains",
+            },
+            {
+                "Etape": "6. Suivi MtM & Journal",
+                "Frequence": "Horaire (XXh05 UTC)",
+                "Role Exact": "Recalcule la NAV Mark-to-Market heure par heure (nav_history_intraday.csv) et fusionne les ordres sans ecrasement.",
+                "Garantie": "Tracabilite 100 % coherente entre state.json et ordres",
+            },
+        ])
+        st.dataframe(process_df, use_container_width=True, hide_index=True)
+
+        st.markdown("---")
+        with st.expander("5. Preuves Empiriques : Ce que la Recherche a Valide vs Elimine (697 paires Vision)", expanded=False):
             st.markdown(
                 """
-                Toutes les briques ci-dessous ont ete testees hors-echantillon sur l'historique repare (697 paires Vision sans biais du survivant, vrais stops 1H et vrai funding 8H) puis retirees faute d'avantage statistique :
-                - **Impulsion BTC -> Altcoin (`std`) & decalage 1H (SVAR)** : 94.5 % a 99.1 % de la reaction des altcoins a lieu dans la meme heure (`h=0`) ; rendement median net negatif apres l'heure d'entree.
-                - **Filtre Skewness BTC & Cointegration ECM/VECM** : 0/12 paires cointegrees survivent a la correction FDR ; la skewness detruit des opportunites sans gain de Sharpe.
-                - **Entree Donchian Breakdown (20j/30j)** : vend dans les rebonds en V (`-62 %` sur 2023-2026).
-                - **Stop serre `2.0 x ATR` en 1H** : coupe 81 % des trades sur des meches intraday avant la continuation du trend.
-                - **Filtres derives Futures (Whales, Retails, OI, plafond funding Long)** : suivi des Whales (`-50 %` a `-75 %`), OI Expansion (`-58 %`), spread marche-neutre en jours neutres (`-19 %` a `-38 %` vs Cash).
+                Toutes les decisions ci-dessous ont ete arbitrees sur **697 paires Binance Vision sans biais du survivant**, avec **vrais stops horaires 1H** et **vrai funding 8H Binance Futures** :
+
+                **Ce qui a ete VALIDE (et integre en production) :**
+                - **Poche Long Hybride `50 % Spot BTC + 50 % Top-3 Fresh Alts (<= 15j) + Sortie Rapide SMA/2`** : sur la grille de stabilite 4x4 (`Fresh 10..25j` x `Exit SMA 15..30j`), **16/16 configs (100 %)** battent `100 % Spot BTC` sur le rendement hors meilleur trade (`Ex-Top1`) aussi bien sur **2021–2026** (`+138.8 %` vs `+65.1 %`, Sharpe `0.76` vs `0.65`) que sur **2023–2026** (`+116.0 %` vs `+76.8 %`, Sharpe `0.92` vs `0.88`, Max DD `-41.6 %` vs `-42.8 %`).
+                - **Ensemble statique 3 poches (`SMA 40/50/60`)** : bat systematiquement la re-optimisation Walk-Forward dynamique tous les 90j (`+145.2 %` statique vs `+30.0 %` dynamique sur 2022–2026 OOS aveugle).
+                - **Execution Spot sur les Longs (0 % funding) + Perp sur les Shorts (carry positif)** + Vol Target 50 % + Stop catastrophe 1H `4.0 x ATR`.
+
+                **Ce qui a ete TESTE puis ELIMINE (faute d'avantage statistique) :**
+                - **Poche Long `100 % Alts` sans socle BTC (`LS1`)** : trop fragile en dominance BTC pure (`2023–2026` : seulement 6.2 % du plateau bat `Spot BTC` en Sharpe).
+                - **Filtres Long additionnels (`No-FOMO <= 20 %`, `KER >= 0.25`, `Breadth <= 75 %`)** : `No-FOMO` coupe les meilleurs breakouts (`+106.6 % -> +48.0 %` sur 2021–2026) ; `KER` et `Breadth` n'apportent aucun gain significatif isoles.
+                - **Impulsion BTC -> Altcoin (`std`) & decalage 1H (SVAR)** : 94.5 % a 99.1 % de la reaction a lieu dans la meme heure (`h=0`).
+                - **Skewness BTC, Cointegration ECM/VECM, Donchian Breakdown (`-62 %`), Stop serre `2.0 x ATR` 1H** (coupe 81 % des trades sur meches intraday).
+                - **Filtres derives Futures (Whales, Retails, OI, Spread neutre en Range)** : detruisent tous la performance hors-echantillon (`-19 %` a `-75 %`).
                 """
             )
 
-        with st.expander("Architecture Technique (Apache Airflow - Quotidien 00h05 UTC + Horaire XXh05 UTC)", expanded=False):
+        with st.expander("6. Architecture Technique (Apache Airflow - Quotidien 00h05 UTC + Horaire XXh05 UTC)", expanded=False):
             st.markdown(
                 """
                 Deux DAGs Airflow orchestrent la production :
-                1. **`dag_crypto_momentum` (00h05 UTC)** : collecte strictement sur bougies 1D cloturees (relecture 3j, deduplication, preservation des paires delistees), archivage quotidien `daily_universe.json`, generation des signaux 3 poches (`SMA 40/50/60`), execution paper trading (`DRY_RUN`), mise a jour de la NAV, et recalcul offline des artefacts de recherche.
-                2. **`dag_crypto_momentum_1h` (XXh05 UTC, chaque heure)** : collecte des bougies 1H cloturees (Parquet), surveillance horaire des **stops catastrophe 1H (`4.0 x ATR`)** sur `state.json`, et archivage horaire des donnees Binance Futures (Funding 8H, OI, ratios Whales/Retails).
+                1. **`dag_crypto_momentum` (00h05 UTC)** : collecte strictement sur bougies 1D cloturees, archivage `daily_universe.json`, generation des signaux **Hybride 3 Poches (`SMA 40/50/60`, Long 50 % BTC + 50 % Top-3 Fresh Alts / Short Top-6)**, execution paper trading (`DRY_RUN`) avec fusion non-destructive des logs, mise a jour NAV, et recalcul offline des artefacts de recherche.
+                2. **`dag_crypto_momentum_1h` (XXh05 UTC, chaque heure)** : collecte des bougies 1H cloturees (Parquet), surveillance horaire des **stops catastrophe 1H (`4.0 x ATR`)**, mise a jour **Mark-to-Market horaire de la NAV (`nav_history_intraday.csv`)**, et archivage horaire Binance Futures (Funding 8H, OI, ratios Whales/Retails).
                 """
             )
             image_path = os.path.join(PROJECT_ROOT, "streamlit_app", "images", "momentum_workflow.png")
@@ -769,6 +866,10 @@ def render():
                     cfg_p = StrategyConfig(
                         start_date=today_str,
                         sma_period=sma_p,
+                        long_basket_size=3,
+                        long_btc_core_weight=0.50,
+                        long_max_breakout_age=15,
+                        long_fast_exit_half_sma=True,
                         alt_rank_window=30,
                         alt_rank_mode="risk_adj",
                         entry_mode="regime_3state",
@@ -784,8 +885,9 @@ def render():
                     is_bull = bool(ind_p["btc_regime_bull"].at[sig_dt])
                     is_bear = bool(ind_p["btc_regime_bear"].at[sig_dt])
                     reg_lbl = "BULL" if is_bull else ("BEAR" if is_bear else "NEUTRAL")
+                    fast_ex = max(5, sma_p // 2)
                     action_lbl = (
-                        "Long Spot BTC (0% funding)"
+                        f"50 % Long Spot BTC + 50 % Top-3 Fresh Alts (<=15j, Exit SMA{fast_ex})"
                         if is_bull
                         else ("Short Perp Top-6 Alts (Risk-Adj 30j)" if is_bear else "100 % Cash (Range)")
                     )
@@ -835,11 +937,51 @@ def render():
                 st.dataframe(reg_tbl, use_container_width=True, hide_index=True)
 
                 st.markdown("---")
-                col_picks, col_bar = st.columns([1, 1.3])
+                col_long_p, col_short_p = st.columns(2)
 
-                # Build Top-6 Risk-Adj 30d Short candidates (on reference SMA 50)
-                with col_picks:
-                    st.markdown("#### Top-6 Short Eligibles (Risk-Adj 30j, Ref SMA 50)")
+                # Build Top-3 Fresh Long Alts candidates (BULL Satellite, Ref SMA 50)
+                with col_long_p:
+                    st.markdown("#### Top-3 Long Fresh Eligibles (Satellite BULL, Ref SMA 50)")
+                    long_rows = []
+                    if ind_ref50 is not None:
+                        st_ab = ind_ref50.get("alt_btc_streak_above", pd.DataFrame())
+                        for sym in active_univ:
+                            if sym == "BTCUSDT" or not bool(panel.fresh_usdt.at[sig_dt, sym]):
+                                continue
+                            bsym = sym[:-4] + "BTC"
+                            if bsym not in ind_ref50["alt_btc_above"].columns or not bool(ind_ref50["alt_btc_above"].at[sig_dt, bsym]):
+                                continue
+                            age_d = int(st_ab.at[sig_dt, bsym]) if (not st_ab.empty and bsym in st_ab.columns and pd.notna(st_ab.at[sig_dt, bsym])) else 0
+                            if age_d > 15:
+                                continue
+                            rk = ind_ref50["alt_rank_ret"].at[sig_dt, sym] if sym in ind_ref50["alt_rank_ret"].columns else np.nan
+                            if pd.isna(rk):
+                                continue
+                            raw30 = float(panel.usdt_close[sym].pct_change(30, fill_method=None).at[sig_dt]) if sym in panel.usdt_close.columns else np.nan
+                            avol = float(ind_ref50["alt_ann_vol"].at[sig_dt, sym]) if sym in ind_ref50["alt_ann_vol"].columns else np.nan
+                            vt_w = min(1.0, 0.50 / avol) * (50.0 / 3.0) if (pd.notna(avol) and avol > 0.05) else (50.0 / 3.0)
+                            long_rows.append({
+                                "Symbole": sym,
+                                "Age Breakout (j)": age_d,
+                                "Score Risk-Adj 30j": round(float(rk), 2),
+                                "Ret 30j (%)": round(raw30 * 100.0, 1) if pd.notna(raw30) else np.nan,
+                                "Poids Slot (% poche)": round(vt_w, 1),
+                            })
+                    if long_rows:
+                        l_df = pd.DataFrame(long_rows).sort_values("Score Risk-Adj 30j", ascending=False).head(3).reset_index(drop=True)
+                        l_df.insert(0, "Rang", range(1, len(l_df) + 1))
+                        st.dataframe(
+                            _style_map(l_df.style, _color_signed_cell, ["Score Risk-Adj 30j", "Ret 30j (%)"]),
+                            use_container_width=True,
+                            hide_index=True,
+                        )
+                        st.caption(f"{len(long_rows)} altcoins du Top-20 passent ALT/BTC > SMA(50) (2j) avec Age <= 15j (Exit rapide SMA 25).")
+                    else:
+                        st.info("Aucun altcoin en breakout frais (<= 15j) sur la derniere cloture.")
+
+                # Build Top-6 Risk-Adj 30d Short candidates (BEAR, Ref SMA 50)
+                with col_short_p:
+                    st.markdown("#### Top-6 Short Eligibles (BEAR, Ref SMA 50)")
                     short_rows = []
                     if ind_ref50 is not None:
                         f3_df = ind_ref50.get("funding_3d_ann", pd.DataFrame())
@@ -878,37 +1020,36 @@ def render():
                         st.info("Aucun altcoin actif ne remplit les conditions Short sur la derniere cloture.")
 
                 # Altcoin Performance Bar Chart (strictly green/red/grey, NaNs excluded)
-                with col_bar:
-                    st.markdown("#### Heatmap Performance Altcoins (3 jours, hors NaN)")
-                    try:
-                        from indicators.calc_indicators import compute_all_indicators
-                        legacy_ind = compute_all_indicators(sma_period=50, roll_lookback=120)
-                        hm_df, bar_colors, _, _, n_missing = build_alt_performance_bar_data(
-                            legacy_ind, today=legacy_ind["btc_close"].index[-1], max_per_side=8
-                        )
-                    except Exception:
-                        hm_df, bar_colors, n_missing = pd.DataFrame(), [], 0
+                st.markdown("#### Heatmap Performance Altcoins (3 jours, hors NaN)")
+                try:
+                    from indicators.calc_indicators import compute_all_indicators
+                    legacy_ind = compute_all_indicators(sma_period=50, roll_lookback=120)
+                    hm_df, bar_colors, _, _, n_missing = build_alt_performance_bar_data(
+                        legacy_ind, today=legacy_ind["btc_close"].index[-1], max_per_side=8
+                    )
+                except Exception:
+                    hm_df, bar_colors, n_missing = pd.DataFrame(), [], 0
 
-                    if not hm_df.empty:
-                        fig_bar = go.Figure(data=[
-                            go.Bar(
-                                x=hm_df["Crypto"],
-                                y=hm_df["3D Return (%)"],
-                                marker_color=bar_colors,
-                                text=[f"{v:+.1f}%" for v in hm_df["3D Return (%)"]],
-                                textposition="outside",
-                                textfont=dict(color="white", size=10),
-                                customdata=hm_df["Statut Relatif"],
-                                hovertemplate="<b>%{x}</b><br>Rendement 3j : %{y:+.2f}%<br>%{customdata}<extra></extra>",
-                            )
-                        ])
-                        fig_bar.add_hline(y=0, line_dash="dash", line_color=COLOR_ZERO_GREY)
-                        _dark_plotly_layout(fig_bar, height=320)
-                        fig_bar.update_layout(yaxis_title="Rendement 3j (%)", xaxis_title="")
-                        st.plotly_chart(fig_bar, use_container_width=True)
-                        st.caption(f"Vert (> 0 %), Rouge (< 0 %), Gris (= 0 %). Valeurs manquantes exclues : {n_missing}.")
-                    else:
-                        st.info("Aucun rendement 3j valide disponible.")
+                if not hm_df.empty:
+                    fig_bar = go.Figure(data=[
+                        go.Bar(
+                            x=hm_df["Crypto"],
+                            y=hm_df["3D Return (%)"],
+                            marker_color=bar_colors,
+                            text=[f"{v:+.1f}%" for v in hm_df["3D Return (%)"]],
+                            textposition="outside",
+                            textfont=dict(color="white", size=10),
+                            customdata=hm_df["Statut Relatif"],
+                            hovertemplate="<b>%{x}</b><br>Rendement 3j : %{y:+.2f}%<br>%{customdata}<extra></extra>",
+                        )
+                    ])
+                    fig_bar.add_hline(y=0, line_dash="dash", line_color=COLOR_ZERO_GREY)
+                    _dark_plotly_layout(fig_bar, height=300)
+                    fig_bar.update_layout(yaxis_title="Rendement 3j (%)", xaxis_title="")
+                    st.plotly_chart(fig_bar, use_container_width=True)
+                    st.caption(f"Vert (> 0 %), Rouge (< 0 %), Gris (= 0 %). Valeurs manquantes exclues : {n_missing}.")
+                else:
+                    st.info("Aucun rendement 3j valide disponible.")
 
             except Exception as e:
                 st.error(f"Erreur de chargement du monitoring live : {e}")
@@ -1218,7 +1359,7 @@ def render():
     # TAB 3: RECHERCHE & ETUDES (MULTI-SMA ENSEMBLE, PLATEAU HEATMAP, ALPHA/BETA, SVAR 1H)
     # ══════════════════════════════════════════════════════════════════════════
     with tab_research:
-        st.markdown("### Recherche Quantitative - Ensemble CTA 3 Poches & Plateau de Stabilite")
+        st.markdown("### Recherche Quantitative - Ensemble Hybride CTA 3 Poches & Plateau de Stabilite")
 
         grid_path = os.path.join(backtest_out_dir, "grid_search_results.csv")
         equity_path = os.path.join(backtest_out_dir, "equity_curves.csv")
@@ -1430,7 +1571,11 @@ def render():
                         allow_long=True,
                         allow_short=True,
                         basket_size=6,
-                        long_btc_only=True,
+                        long_basket_size=3,
+                        long_btc_only=False,
+                        long_btc_core_weight=0.50,
+                        long_max_breakout_age=15,
+                        long_fast_exit_half_sma=True,
                         entry_mode="regime_3state",
                         exit_mode="catastrophe_plus_regime",
                         sma_period=50,

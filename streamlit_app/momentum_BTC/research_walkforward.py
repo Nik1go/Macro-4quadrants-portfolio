@@ -874,10 +874,13 @@ def run_sma_plateau_and_btc_attribution(
         min_short_funding_3d_ann=-0.20,
     )
 
-    for rank_lbl, rk_w, rk_m in [("M11_Raw14", 14, "raw"), ("M12_RiskAdj30", 30, "risk_adj")]:
+    for rank_lbl, rk_w, rk_m, extra_kw in [
+        ("M12_SpotBTC_RiskAdj30", 30, "risk_adj", dict(long_btc_only=True, long_btc_core_weight=0.0, long_max_breakout_age=None, long_fast_exit_half_sma=False)),
+        ("LS3_Hybrid50_Fresh15_HalfSMA", 30, "risk_adj", dict(long_btc_only=False, long_btc_core_weight=0.50, long_basket_size=3, long_max_breakout_age=15, long_fast_exit_half_sma=True)),
+    ]:
         eq_by_sma: Dict[int, pd.DataFrame] = {}
         for sma_p in sma_values:
-            cfg = replace(base_tpl, sma_period=int(sma_p), alt_rank_window=rk_w, alt_rank_mode=rk_m)
+            cfg = replace(base_tpl, sma_period=int(sma_p), alt_rank_window=rk_w, alt_rank_mode=rk_m, **extra_kw)
             res = es.run_event_and_portfolio_study(panel, cfg, forced_eval_dates=common_dates, compute_ci=False)
             eq_by_sma[int(sma_p)] = res["equity_df"]
             attr = compute_btc_benchmark_attribution(res["equity_df"], btc_close, init_cash=init_cash)
@@ -888,8 +891,10 @@ def run_sma_plateau_and_btc_attribution(
             row.pop("n_1h_stops", None)
             rows.append(row)
 
-        # Zero-overfit CTA Ensemble: equal-weight daily return blend across SMA 40 / 60 / 80 (or closest available)
-        ens_smas = [s for s in (40, 60, 75) if s in eq_by_sma and not eq_by_sma[s].empty]
+        # Zero-overfit CTA Ensemble: equal-weight daily return blend across SMA 40 / 50 / 60 (or closest available)
+        ens_smas = [s for s in (40, 50, 60) if s in eq_by_sma and not eq_by_sma[s].empty]
+        if len(ens_smas) < 2:
+            ens_smas = [s for s in (40, 60, 75) if s in eq_by_sma and not eq_by_sma[s].empty]
         if len(ens_smas) >= 2:
             ret_cols = []
             for s in ens_smas:

@@ -1423,16 +1423,24 @@ class TestHourlyStopsFundingAndWalkForward(unittest.TestCase):
         self.assertEqual(set(ens_res["trades_df"]["pocket_sma"]), {40, 50, 60})
         self.assertGreater(ens_res["portfolio_stats"]["tot_ret_pct"], 0.0)
 
-        # 2) Live 3-pocket CTA signal generator on Bull end-of-panel (day 105) -> 3 Spot Long BTC entries
+        # 2) Live 3-pocket Hybrid CTA signal generator on Bull end-of-panel (day 105) -> Core Spot BTC + Fresh Spot SOL
+        # Make SOLUSDT break out fresh above SOLBTC SMA only in the last 8 days before day 105
+        sol_bull = np.concatenate([
+            np.linspace(100.0, 120.0, 97),
+            np.linspace(125.0, 220.0, 8),
+        ])
+        usdt_close_b = pd.DataFrame({"BTCUSDT": btc_c[:105], "SOLUSDT": sol_bull}, index=dates[:105])
+        usdt_open_b = usdt_close_b.shift(1).bfill()
+        alt_btc_b = pd.DataFrame({"SOLBTC": sol_bull / btc_c[:105]}, index=dates[:105])
         bull_panel = es.MarketPanel(
             dates=dates[:105],
-            usdt_open=usdt_open.iloc[:105],
-            usdt_high=usdt_high.iloc[:105],
-            usdt_low=usdt_low.iloc[:105],
-            usdt_close=usdt_close.iloc[:105],
+            usdt_open=usdt_open_b,
+            usdt_high=np.maximum(usdt_open_b, usdt_close_b) * 1.005,
+            usdt_low=np.minimum(usdt_open_b, usdt_close_b) * 0.995,
+            usdt_close=usdt_close_b,
             usdt_quote_vol=usdt_qvol.iloc[:105],
             fresh_usdt=fresh_u.iloc[:105],
-            alt_btc_close=alt_btc.iloc[:105],
+            alt_btc_close=alt_btc_b,
             fresh_btc=fresh_b.iloc[:105],
             daily_universe={},
         )
@@ -1443,17 +1451,20 @@ class TestHourlyStopsFundingAndWalkForward(unittest.TestCase):
             rep_bull, st_bull = generate_multi_sma_cta_signals(
                 panel=bull_panel, state=init_state, smas=(40, 50, 60), crypto_dir=crypto_dir, save_outputs=True
             )
-            self.assertEqual(len(rep_bull["entries"]), 3)
+            # Each of the 3 pockets opens 1 Core Spot BTCUSDT + 1 Fresh Spot SOLUSDT = 6 entries!
+            self.assertEqual(len(rep_bull["entries"]), 6)
             self.assertEqual({e["pocket_sma"] for e in rep_bull["entries"]}, {40, 50, 60})
-            self.assertEqual({e["symbol"] for e in rep_bull["entries"]}, {"BTCUSDT"})
+            self.assertEqual({e["symbol"] for e in rep_bull["entries"]}, {"BTCUSDT", "SOLUSDT"})
             self.assertEqual({e["venue"] for e in rep_bull["entries"]}, {"spot"})
             self.assertEqual({p["atr_mult"] for p in st_bull["positions"]}, {4.0})
+            sol_fast_exits = {p["pocket_sma"]: p.get("fast_exit_sma") for p in st_bull["positions"] if p["symbol"] == "SOLUSDT"}
+            self.assertEqual(sol_fast_exits, {40: 20, 50: 25, 60: 30})
 
-            # 3) Live 3-pocket CTA on Bear end-of-panel (day 200) -> exits all 3 BTC longs and opens Short SOLUSDT
+            # 3) Live 3-pocket CTA on Bear end-of-panel (day 200) -> exits all 6 Longs (3 BTC + 3 SOL) and opens Short SOLUSDT
             rep_bear, st_bear = generate_multi_sma_cta_signals(
                 panel=panel, state=st_bull, smas=(40, 50, 60), crypto_dir=crypto_dir, save_outputs=True
             )
-            self.assertEqual(len(rep_bear["exits"]), 3)
+            self.assertEqual(len(rep_bear["exits"]), 6)
             self.assertEqual(len(rep_bear["entries"]), 3)
             self.assertEqual({e["symbol"] for e in rep_bear["entries"]}, {"SOLUSDT"})
             self.assertEqual({e["side"] for e in rep_bear["entries"]}, {"short"})
